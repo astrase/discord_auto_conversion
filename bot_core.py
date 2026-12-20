@@ -23,6 +23,12 @@ _BLUESKY_POST_ID_RE = re.compile(r"^[A-Za-z0-9]{8,20}$")
 _INSTAGRAM_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{8,20}$")
 _INSTAGRAM_USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
 _INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
+_FANTIA_ID_RE = re.compile(r"^[0-9]{1,25}$")
+_FANTIA_HOSTS = {"fantia.jp", "www.fantia.jp"}
+_FANBOX_CREATOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_FANBOX_POST_ID_RE = re.compile(r"^[0-9]{1,25}$")
+# Subdomains that belong to FANBOX itself, never to a creator page.
+_FANBOX_RESERVED_SUBDOMAINS = {"www", "api", "accounts", "img", "assets", "help"}
 _PIXIV_HOSTS = {"pixiv.net", "www.pixiv.net", "touch.pixiv.net"}
 _PIXIV_LOCALES = {"en", "ja", "zh", "zh-tw", "ko", "th", "id", "de", "fr", "es", "vi"}
 
@@ -568,8 +574,87 @@ def normalize_instagram_url(candidate: str) -> tuple[str, str] | None:
     return f"https://www.instagram.com/{canonical_kind}/{code}/", f"instagram_{code}"
 
 
+def normalize_fantia_url(candidate: str) -> tuple[str, str] | None:
+    """Validate a single Fantia post URL and return its canonical URL/key.
+
+    Both fantia.jp/posts/<id> and the fanclub-scoped
+    fantia.jp/fanclubs/<fanclub_id>/posts/<id> forms are accepted and
+    canonicalized to the plain post URL. Fanclub top pages and other
+    listing pages are intentionally excluded to prevent bulk downloads.
+    """
+    candidate = candidate.strip().rstrip(_TRAILING_PUNCTUATION)
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or host not in _FANTIA_HOSTS:
+            return None
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return None
+    except ValueError:
+        return None
+
+    parts = [part for part in parsed.path.split("/") if part]
+    post_id: str | None = None
+    if len(parts) == 2 and parts[0].lower() == "posts":
+        post_id = parts[1]
+    elif (
+        len(parts) == 4
+        and parts[0].lower() == "fanclubs"
+        and _FANTIA_ID_RE.fullmatch(parts[1])
+        and parts[2].lower() == "posts"
+    ):
+        post_id = parts[3]
+    if post_id is None or not _FANTIA_ID_RE.fullmatch(post_id):
+        return None
+    return f"https://fantia.jp/posts/{post_id}", f"fantia_{post_id}"
+
+
+def normalize_fanbox_url(candidate: str) -> tuple[str, str] | None:
+    """Validate a single pixivFANBOX post URL and return its canonical URL/key.
+
+    Both <creator>.fanbox.cc/posts/<id> and
+    www.fanbox.cc/@<creator>/posts/<id> forms are accepted and
+    canonicalized to the www.fanbox.cc/@<creator> form. Creator top pages
+    and other listing pages are intentionally excluded.
+    """
+    candidate = candidate.strip().rstrip(_TRAILING_PUNCTUATION)
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https":
+            return None
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return None
+    except ValueError:
+        return None
+
+    parts = [part for part in parsed.path.split("/") if part]
+    creator: str | None = None
+    post_id: str | None = None
+    if host.endswith(".fanbox.cc"):
+        subdomain = host[: -len(".fanbox.cc")]
+        if "." not in subdomain and subdomain not in _FANBOX_RESERVED_SUBDOMAINS:
+            if len(parts) == 2 and parts[0].lower() == "posts":
+                creator, post_id = subdomain, parts[1]
+        elif subdomain == "www":
+            if len(parts) == 3 and parts[0].startswith("@") and parts[1].lower() == "posts":
+                creator, post_id = parts[0][1:], parts[2]
+    elif host == "fanbox.cc":
+        if len(parts) == 3 and parts[0].startswith("@") and parts[1].lower() == "posts":
+            creator, post_id = parts[0][1:], parts[2]
+    if (
+        creator is None
+        or post_id is None
+        or not _FANBOX_CREATOR_RE.fullmatch(creator)
+        or not _FANBOX_POST_ID_RE.fullmatch(post_id)
+    ):
+        return None
+    creator = creator.lower()
+    return f"https://www.fanbox.cc/@{creator}/posts/{post_id}", f"fanbox_{creator}_{post_id}"
+
+
 def normalize_media_url(candidate: str) -> tuple[str, str] | None:
-    """Validate a supported X/Twitter, Pixiv, Misskey.io, Bluesky, or Instagram media URL."""
+    """Validate a supported X/Twitter, Pixiv, Misskey.io, Bluesky, Instagram, Fantia, or FANBOX media URL."""
     normalized_x = normalize_x_url(candidate)
     if normalized_x is not None:
         return normalized_x
@@ -582,7 +667,13 @@ def normalize_media_url(candidate: str) -> tuple[str, str] | None:
     normalized_bluesky = normalize_bluesky_url(candidate)
     if normalized_bluesky is not None:
         return normalized_bluesky
-    return normalize_instagram_url(candidate)
+    normalized_instagram = normalize_instagram_url(candidate)
+    if normalized_instagram is not None:
+        return normalized_instagram
+    normalized_fantia = normalize_fantia_url(candidate)
+    if normalized_fantia is not None:
+        return normalized_fantia
+    return normalize_fanbox_url(candidate)
 
 
 def is_misskey_url(url: str) -> bool:
@@ -617,8 +708,25 @@ def is_instagram_url(url: str) -> bool:
         return False
 
 
+def is_fantia_url(url: str) -> bool:
+    """Return whether a previously validated URL belongs to Fantia."""
+    try:
+        return (urlsplit(url).hostname or "").lower() in _FANTIA_HOSTS
+    except ValueError:
+        return False
+
+
+def is_fanbox_url(url: str) -> bool:
+    """Return whether a previously validated URL belongs to pixivFANBOX."""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+        return host == "fanbox.cc" or host.endswith(".fanbox.cc")
+    except ValueError:
+        return False
+
+
 def extract_media_urls(text: str) -> list[tuple[str, str]]:
-    """Extract unique supported X, Pixiv, Misskey.io, Bluesky, and Instagram links in message order."""
+    """Extract unique supported X, Pixiv, Misskey.io, Bluesky, Instagram, Fantia, and FANBOX links in message order."""
     found: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
     for match in _URL_CANDIDATE_RE.finditer(text or ""):
@@ -690,6 +798,20 @@ def classify_media_paths(paths: list[str | Path]) -> str:
     if suffixes & IMAGE_EXTENSIONS:
         return "image"
     raise ValueError("対応する動画・音声・画像ファイルがありません。")
+
+
+DISCORD_MAX_ATTACHMENTS_PER_MESSAGE = 10
+
+
+def chunk_attachments(items: list, size: int = DISCORD_MAX_ATTACHMENTS_PER_MESSAGE) -> list[list]:
+    """Split attachments into Discord-sized groups, preserving order.
+
+    Discord accepts at most 10 attachments per message, so posts with more
+    files are sent as several sequential messages instead of failing.
+    """
+    if size <= 0:
+        raise ValueError("chunk size must be positive")
+    return [items[start:start + size] for start in range(0, len(items), size)]
 
 
 def extract_x_urls(text: str) -> list[tuple[str, str]]:

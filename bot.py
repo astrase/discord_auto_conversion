@@ -35,11 +35,12 @@ except ImportError as exc:
 from bot_core import (
     AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS,
     DedupStore, classify_media_paths, extract_media_urls, file_size_bytes,
-    format_post_metadata, is_bluesky_url, is_instagram_url, is_misskey_url, is_pixiv_url, mb_to_bytes, normalize_cookie_browser,
+    format_post_metadata, is_bluesky_url, is_fanbox_url, is_fantia_url, is_instagram_url, is_misskey_url, is_pixiv_url, mb_to_bytes, normalize_cookie_browser,
     normalize_cookie_browsers, normalize_display_settings, resolve_display_settings, should_ignore_bot_message,
     message_text_for_url_detection, positive_int, looks_like_auth_error,
     browser_cookie_lock_guidance, find_default_cookie_file, normalize_channel_bool_overrides,
     resolve_channel_bool_setting, write_config_json, sanitize_webhook_username, split_message_content,
+    chunk_attachments,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -365,10 +366,8 @@ def _choose_media_files(paths: list[Path]) -> tuple[list[Path], str]:
         return choices[:1], media_type
     choices = [path for path in paths if path.suffix.lower() in IMAGE_EXTENSIONS]
     choices.sort(key=lambda path: path.name.casefold())
-    # Discord accepts at most 10 attachments in a single message. Fail safely
-    # rather than posting only some images and deleting the source link.
-    if len(choices) > 10:
-        raise RuntimeError(f"画像が{len(choices)}枚あります。Discordの1メッセージあたりの添付上限10枚を超えるため投稿できません。")
+    # More than 10 images are fine: the upload step splits them into
+    # sequential messages of at most 10 attachments each.
     return choices, media_type
 
 
@@ -394,7 +393,7 @@ def _download_images_with_gallery_dl(
             command.extend(["--cookies", source_value])
         elif source_kind == "browser":
             command.extend(["--cookies-from-browser", source_value])
-        command.extend(["--range", "1-10", url])
+        command.append(url)
         try:
             result = subprocess.run(
                 command, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -509,7 +508,7 @@ def _download_pixiv_with_gallery_dl(
         sys.executable, "-m", "gallery_dl", "--config-ignore", "--config-json", str(auth_config),
         "--quiet", "--no-mtime", "--no-part", "--windows-filenames",
         "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M",
-        "--range", "1-10", "--write-metadata",
+        "--write-metadata",
     ]
     cookie_browsers = configured_cookie_browsers(config)
     if cookie_browsers:
@@ -653,6 +652,171 @@ def _download_bluesky_with_gallery_dl(
     metadata = _read_bluesky_sidecar_metadata(media_dir)
     selected, media_type = _choose_media_files(media_paths)
     return selected, metadata, media_type
+
+
+def _read_fantia_fanbox_sidecar_metadata(output_dir: Path, platform: str) -> dict[str, Any]:
+    """Read the first gallery-dl metadata sidecar for a Fantia/FANBOX post.
+
+    Field names differ between the two extractors, so several known keys are
+    tried and anything missing is simply omitted from the display metadata.
+    """
+    candidates = sorted(
+        (path for path in output_dir.rglob("*.json")),
+        key=lambda path: path.name.casefold(),
+    )
+    for path in candidates:
+        try:
+            with path.open("r", encoding="utf-8") as fp:
+                data = json.load(fp)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            data = data[0]
+        if not isinstance(data, dict):
+            continue
+        user_value = data.get("user") or data.get("creator")
+        uploader: Any = (
+            data.get("fanclub_name") or data.get("creator_name") or data.get("user_name")
+        )
+        uploader_id: Any = (
+            data.get("fanclub_user_name") or data.get("creator_id") or data.get("creatorId")
+        )
+        if isinstance(user_value, dict):
+            uploader = uploader or user_value.get("name")
+            uploader_id = uploader_id or user_value.get("userId") or user_value.get("id")
+        elif isinstance(user_value, str):
+            uploader = uploader or user_value
+        # Only display a true account/handle as @name; don't mislabel numeric IDs.
+        if uploader_id is not None and str(uploader_id).isdigit():
+            uploader_id = None
+        description = data.get("description") or data.get("comment") or data.get("excerpt")
+        if not isinstance(description, str):
+            description = None
+        metadata = {
+            "platform": platform,
+            "title": data.get("title") or data.get("post_title"),
+            "description": description,
+            "uploader": uploader,
+            "uploader_id": uploader_id,
+        }
+        if any(metadata.get(key) for key in ("title", "description", "uploader", "uploader_id")):
+            return {key: value for key, value in metadata.items() if value is not None}
+    return {"platform": platform}
+
+
+def _download_fantia_fanbox_with_gallery_dl(
+    url: str,
+    output_dir: Path,
+    config: dict[str, Any],
+    logger: logging.Logger,
+    *,
+    platform: str,
+    cookie_domain: str,
+    media_subdir: str,
+) -> tuple[list[Path], dict[str, Any], str]:
+    """Download one Fantia/FANBOX post's media with gallery-dl.
+
+    Free posts work without an account. Paid-plan posts are fetched only
+    with the user's own logged-in browser cookies (the same cookie sources
+    as X, filtered to the site domain like Pixiv); content the user cannot
+    access in the browser is not bypassed. If every cookie source fails, a
+    final anonymous attempt is made so free posts still work when a browser
+    cookie database is locked.
+    """
+    sources = configured_cookie_sources(config)
+    if ("anonymous", "") not in sources:
+        sources.append(("anonymous", ""))
+    last_error = "gallery-dlからファイルが返りませんでした"
+    partial: tuple[list[Path], Path] | None = None
+    for source_index, source in enumerate(sources):
+        source_kind, source_value = source
+        source_label = cookie_source_label(source)
+        safe_source = "cookies-file" if source_kind == "file" else (source_value or "anonymous")
+        media_dir = output_dir / media_subdir / safe_source
+        media_dir.mkdir(parents=True, exist_ok=True)
+        command = [
+            sys.executable, "-m", "gallery_dl", "--config-ignore",
+            "--quiet", "--no-mtime", "--no-part", "--windows-filenames",
+            "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M",
+            "--write-metadata",
+        ]
+        if source_kind == "file":
+            command.extend(["--cookies", source_value])
+        elif source_kind == "browser":
+            command.extend(["--cookies-from-browser", f"{source_value}/{cookie_domain}"])
+        command.append(url)
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=240, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("gallery-dlがインストールされていません。setup.bat または update.bat を実行してください。") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{platform}のメディア取得がタイムアウトしました。") from exc
+
+        media_paths = [
+            path for path in media_dir.rglob("*")
+            if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
+            and not path.name.lower().endswith((".part", ".tmp"))
+            and path.stat().st_size > 0
+        ]
+        if media_paths and result.returncode == 0:
+            if source_kind != "anonymous":
+                logger.info("%s用Cookieでの取得に成功しました (source=%s)。Cookie値は記録しません。", platform, source_label)
+            metadata = _read_fantia_fanbox_sidecar_metadata(media_dir, platform)
+            selected, media_type = _choose_media_files(media_paths)
+            return selected, metadata, media_type
+        if media_paths and partial is None:
+            # Remember a partial result in case every later source fails,
+            # matching the Pixiv/Bluesky behavior of using downloaded files.
+            partial = (media_paths, media_dir)
+        if result.returncode == 0 and not media_paths:
+            last_error = "gallery-dlからファイルが返りませんでした"
+        else:
+            last_error = result.stderr or f"gallery-dl終了コード {result.returncode}"
+        logger.warning(
+            "%s gallery-dl取得失敗 (source=%s, 終了コード=%s): %s",
+            platform, source_label, result.returncode, last_error[-1200:],
+        )
+    if partial is not None:
+        media_paths, media_dir = partial
+        metadata = _read_fantia_fanbox_sidecar_metadata(media_dir, platform)
+        selected, media_type = _choose_media_files(media_paths)
+        return selected, metadata, media_type
+    diagnostic = safe_exception_summary(RuntimeError(last_error), 600)
+    raise RuntimeError(
+        f"{platform}取得失敗: {diagnostic}。"
+        f"有料プラン限定投稿は、Firefox/Braveで{platform}にログインし、"
+        "対象プランに加入していることを確認してください。"
+    )
+
+
+def _download_fantia_with_gallery_dl(
+    url: str,
+    output_dir: Path,
+    config: dict[str, Any],
+    logger: logging.Logger,
+) -> tuple[list[Path], dict[str, Any], str]:
+    """Download one Fantia post's media with gallery-dl."""
+    return _download_fantia_fanbox_with_gallery_dl(
+        url, output_dir, config, logger,
+        platform="Fantia", cookie_domain="fantia.jp", media_subdir="fantia_media",
+    )
+
+
+def _download_fanbox_with_gallery_dl(
+    url: str,
+    output_dir: Path,
+    config: dict[str, Any],
+    logger: logging.Logger,
+) -> tuple[list[Path], dict[str, Any], str]:
+    """Download one pixivFANBOX post's media with gallery-dl."""
+    return _download_fantia_fanbox_with_gallery_dl(
+        url, output_dir, config, logger,
+        platform="FANBOX", cookie_domain="fanbox.cc", media_subdir="fanbox_media",
+    )
 
 
 _MISSKEY_MEDIA_HOSTS = (
@@ -898,13 +1062,17 @@ def download_media_sync(
     ffmpeg_path: str | None,
     logger: logging.Logger,
 ) -> tuple[list[Path], dict[str, Any], str]:
-    """Download Misskey.io, Pixiv, Bluesky, Instagram, or X media using the corresponding extractor."""
+    """Download Misskey.io, Pixiv, Bluesky, Fantia, FANBOX, Instagram, or X media using the corresponding extractor."""
     if is_misskey_url(url):
         return _download_misskey_with_api(url, output_dir, config, logger)
     if is_pixiv_url(url):
         return _download_pixiv_with_gallery_dl(url, output_dir, config, ffmpeg_path, logger)
     if is_bluesky_url(url):
         return _download_bluesky_with_gallery_dl(url, output_dir, config, logger)
+    if is_fantia_url(url):
+        return _download_fantia_with_gallery_dl(url, output_dir, config, logger)
+    if is_fanbox_url(url):
+        return _download_fanbox_with_gallery_dl(url, output_dir, config, logger)
     # Instagram falls through to the yt-dlp path below (with the gallery-dl
     # image fallback); browser cookies are reused the same way as for X.
 
@@ -2457,9 +2625,6 @@ class XVideoBot(discord.Client):
 
                 if not media_paths:
                     raise FileNotFoundError("ダウンロードされたメディアファイルがありません。")
-                if media_type == "image" and len(media_paths) > 10:
-                    raise RuntimeError(f"画像が{len(media_paths)}枚あります。Discordの1メッセージ上限10個を超えています。")
-
                 limit = self._upload_limit_bytes(job.message)
                 upload_paths: list[Path] = []
                 for media_path in media_paths:
@@ -2537,6 +2702,8 @@ class XVideoBot(discord.Client):
                     "pixiv" if is_pixiv_url(job.url)
                     else "misskey" if is_misskey_url(job.url)
                     else "bluesky" if is_bluesky_url(job.url)
+                    else "fantia" if is_fantia_url(job.url)
+                    else "fanbox" if is_fanbox_url(job.url)
                     else "instagram" if is_instagram_url(job.url)
                     else "x"
                 )
@@ -2549,7 +2716,7 @@ class XVideoBot(discord.Client):
                     else:
                         base_names.append(f"{platform_prefix}_{media_type}_{job.status_id}{suffix}")
 
-                await self._upload_with_retry(job, upload_paths, base_names, post_metadata)
+                await self._upload_with_retry(job, upload_paths, base_names, post_metadata, media_type)
                 final_success = True
                 self.dedup_store.set_status(job.status_id, "success")
                 total_size = sum(file_size_bytes(path) for path in upload_paths)
@@ -2598,7 +2765,8 @@ class XVideoBot(discord.Client):
         return max(1, int(limit))
 
     async def _upload_with_retry(
-        self, job: Job, paths: list[Path], filenames: list[str], metadata: dict[str, Any] | None = None
+        self, job: Job, paths: list[Path], filenames: list[str],
+        metadata: dict[str, Any] | None = None, media_type: str = "",
     ) -> None:
         if not paths or len(paths) != len(filenames):
             raise RuntimeError("アップロード対象ファイルの指定が不正です。")
@@ -2617,6 +2785,14 @@ class XVideoBot(discord.Client):
             display_metadata.setdefault("platform", "Bluesky")
             if channel_display.get("heading") == "X投稿情報":
                 channel_display["heading"] = "Bluesky投稿情報"
+        elif is_fantia_url(job.url):
+            display_metadata.setdefault("platform", "Fantia")
+            if channel_display.get("heading") == "X投稿情報":
+                channel_display["heading"] = "Fantia投稿情報"
+        elif is_fanbox_url(job.url):
+            display_metadata.setdefault("platform", "FANBOX")
+            if channel_display.get("heading") == "X投稿情報":
+                channel_display["heading"] = "FANBOX投稿情報"
         elif is_instagram_url(job.url):
             display_metadata.setdefault("platform", "Instagram")
             if channel_display.get("heading") == "X投稿情報":
@@ -2624,20 +2800,31 @@ class XVideoBot(discord.Client):
         content = format_post_metadata(display_metadata, job.url, max_chars=1850, settings=channel_display)
         suppress_embeds = bool(channel_display.get("suppress_embeds", True))
         source_ref = f"<{job.url}>" if suppress_embeds else job.url
-        batch_count = (len(paths) + 9) // 10
-        for batch_index, start in enumerate(range(0, len(paths), 10)):
-            batch_paths = paths[start:start + 10]
-            batch_filenames = filenames[start:start + 10]
+        # Discord accepts at most 10 attachments per message. Split videos
+        # and multi-image posts alike are sent as sequential batches; the
+        # metadata text goes on the first message only.
+        batches = list(zip(chunk_attachments(paths), chunk_attachments(filenames)))
+        batch_count = len(batches)
+        if media_type == "image":
+            split_label = f"🖼️ 画像{len(paths)}枚"
+            continuation_label = "🖼️ 画像の続き"
+        elif media_type == "video":
+            split_label = f"🎞️ 分割動画（全{len(paths)}パート）"
+            continuation_label = "🎞️ 分割動画の続き"
+        else:
+            split_label = f"📎 添付ファイル{len(paths)}件"
+            continuation_label = "📎 続き"
+        for batch_index, (batch_paths, batch_filenames) in enumerate(batches):
             if batch_index == 0:
                 batch_content = content
                 if batch_count > 1:
-                    batch_content = f"🎞️ 分割動画（1/{len(paths)}パート）\n{content}"[:1900]
+                    batch_content = f"{split_label}（メッセージ 1/{batch_count}）\n{content}"[:1900]
             else:
-                batch_content = f"🎞️ 分割動画の続き（メッセージ {batch_index + 1}/{batch_count}）\nソース: {source_ref}"[:1900]
+                batch_content = f"{continuation_label}（メッセージ {batch_index + 1}/{batch_count}）\nソース: {source_ref}"[:1900]
             last_error = None
             for attempt in range(3):
                 try:
-                    # Discord allows at most 10 attachments per message; large videos are sent in batches.
+                    # Each batch holds at most 10 attachments (Discord's per-message limit).
                     files: list[discord.File] = []
                     try:
                         for path, filename in zip(batch_paths, batch_filenames):

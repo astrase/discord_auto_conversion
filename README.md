@@ -2,7 +2,7 @@
 
 指定したDiscordチャンネルに投稿されたリンクから画像・動画・音声を取得し、元リンクと一緒にDiscordへ再投稿する、Windows 11向けのローカルBotです。
 
-- 対応サイト: X / FixupX系 / X Spaces、Pixiv、Fantia、pixivFANBOX、Misskey.io、Bluesky、Instagram、Danbooru
+- 対応サイト:**X** / **FixupX系** / **X Spaces**、**Pixiv**、**Fantia**、**pixivFANBOX**、**Misskey.io**、**Bluesky**、**Instagram**、**Danbooru**
 - メディアが11個以上ある場合は、10個ずつ複数メッセージに分割して送信します
 - サーバー間の履歴複製（clone）と、新規投稿の継続同期（sync）もできます
 - 無料のPythonライブラリ（yt-dlp / gallery-dl / discord.py）を使用します。外部ストレージや動画共有サイトへの再アップロードは行いません
@@ -35,15 +35,15 @@
 
 | サイト | 対応リンク | 取得方法・備考 |
 |---|---|---|
-| X / Twitter | `x.com` / `twitter.com` の投稿、FixupX/FxTwitter系（`fixupx.com`、`xfixup.com`、`fxtwitter.com`、`twittpr.com`） | 動画・音声は主にyt-dlp、画像はgallery-dl。FixupX系は元の `x.com` 投稿URLに正規化します |
-| X Spaces | `https://x.com/i/spaces/スペースID`（`twitter.com` も可） | 録音公開済みのSpacesのみ。配信中・録音未公開・認証が必要なものは取得できない場合があります |
-| Pixiv | `https://www.pixiv.net/artworks/作品ID`、小説リンク | gallery-dl。うごイラはFFmpeg検出時にMP4変換を試みます。小説は表紙画像のみで、本文の転送はしません。OAuthトークンが必要です（[CookieとPixivトークン](#cookieとpixivトークン)） |
-| Fantia | `https://fantia.jp/posts/投稿ID` | gallery-dl。有料プラン限定投稿は、ブラウザーでログイン＋プラン加入している場合のみ取得できます |
-| pixivFANBOX | `https://www.fanbox.cc/@クリエイターID/posts/投稿ID` | 同上。一覧ページ（ファンクラブ／クリエイターのトップ）は対象外で、個別投稿リンクだけを処理します |
-| Danbooru | `https://danbooru.donmai.us/posts/投稿ID` | 旧形式 `/post/show/投稿ID` も可。タグ検索・一覧ページは対象外で、個別投稿リンクだけを処理します |
-| Misskey.io | `misskey.io` のノート | 添付メディアを取得します |
-| Bluesky | `bsky.app` の投稿 | 添付メディアを取得します |
-| Instagram | `instagram.com` の投稿・リール（`/p/`、`/reel/`） | 添付メディアを取得します |
+| **X / Twitter** | `x.com` / `twitter.com` の投稿、FixupX/FxTwitter系（`fixupx.com`、`xfixup.com`、`fxtwitter.com`、`twittpr.com`） | 動画・音声は主にyt-dlp、画像はgallery-dl。FixupX系は元の `x.com` 投稿URLに正規化します |
+| **X Spaces** | `https://x.com/i/spaces/スペースID`（`twitter.com` も可） | 録音公開済みのSpacesのみ。配信中・録音未公開・認証が必要なものは取得できない場合があります |
+| **Pixiv** | `https://www.pixiv.net/artworks/作品ID`、小説リンク | gallery-dl。うごイラはFFmpeg検出時にMP4変換を試みます。小説は表紙画像のみで、本文の転送はしません。OAuthトークンが必要です（[CookieとPixivトークン](#cookieとpixivトークン)） |
+| **Fantia** | `https://fantia.jp/posts/投稿ID` | gallery-dl。有料プラン限定投稿は、ブラウザーでログイン＋プラン加入している場合のみ取得できます |
+| **pixivFANBOX** | `https://www.fanbox.cc/@クリエイターID/posts/投稿ID` | 同上。一覧ページ（ファンクラブ／クリエイターのトップ）は対象外で、個別投稿リンクだけを処理します |
+| **Danbooru** | `https://danbooru.donmai.us/posts/投稿ID` | 旧形式 `/post/show/投稿ID` も可。タグ検索・一覧ページは対象外で、個別投稿リンクだけを処理します |
+| **Misskey.io** | `misskey.io` のノート | 添付メディアを取得します |
+| **Bluesky** | `bsky.app` の投稿 | 添付メディアを取得します |
+| **Instagram** | `instagram.com` の投稿・リール（`/p/`、`/reel/`） | 添付メディアを取得します |
 
 URLは厳格に検証します。HTTPSで、対応ホストの決まったパス形式のものだけを処理し、他ドメイン、ユーザー情報付きURL、ポート付きURL、不正な投稿パスは拒否します。Bot自身や他のBotのメッセージは処理しません（Webhook投稿は除く）。
 

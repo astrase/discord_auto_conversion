@@ -2,7 +2,7 @@
 
 指定したDiscordチャンネルに投稿されたリンクから画像・動画・音声を取得し、元リンクと一緒にDiscordへ再投稿する、Windows 11向けのローカルBotです。
 
-- 対応サイト: X / FixupX系 / X Spaces、Pixiv、Fantia、pixivFANBOX、Misskey.io、Bluesky、Instagram
+- 対応サイト: # X / FixupX系 / X Spaces、Pixiv、Fantia、pixivFANBOX、Misskey.io、Bluesky、Instagram
 - メディアが11個以上ある場合は、10個ずつ複数メッセージに分割して送信します
 - サーバー間の履歴複製（clone）と、新規投稿の継続同期（sync）もできます
 - 無料のPythonライブラリ（yt-dlp / gallery-dl / discord.py）を使用します。外部ストレージや動画共有サイトへの再アップロードは行いません

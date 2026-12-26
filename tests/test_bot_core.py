@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 
+import bot_core
 from bot_core import (
     DedupStore, classify_media_paths, extract_x_urls, file_size_bytes,
     extract_media_urls, format_post_metadata, mb_to_bytes, normalize_cookie_browser,
@@ -817,3 +818,26 @@ class PlaceholderTokenTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class DanbooruUrlTests(unittest.TestCase):
+    def test_posts_url(self):
+        self.assertEqual(
+            bot_core.normalize_danbooru_url("https://danbooru.donmai.us/posts/8660002"),
+            ("https://danbooru.donmai.us/posts/8660002", "danbooru_8660002"),
+        )
+
+    def test_legacy_show_url_with_query(self):
+        self.assertEqual(
+            bot_core.normalize_danbooru_url("https://danbooru.donmai.us/post/show/8660002?q=foo"),
+            ("https://danbooru.donmai.us/posts/8660002", "danbooru_8660002"),
+        )
+
+    def test_listing_rejected(self):
+        self.assertIsNone(bot_core.normalize_danbooru_url("https://danbooru.donmai.us/posts?tags=foo"))
+        self.assertIsNone(bot_core.normalize_danbooru_url("https://danbooru.donmai.us/posts/abc"))
+
+    def test_extract(self):
+        found = bot_core.extract_media_urls("見て https://danbooru.donmai.us/posts/123 。")
+        self.assertEqual(found, [("https://danbooru.donmai.us/posts/123", "danbooru_123")])
+        self.assertTrue(bot_core.is_danbooru_url(found[0][0]))

@@ -34,7 +34,7 @@ except ImportError as exc:
 from bot_core import (
     AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS,
     DedupStore, classify_media_paths, extract_media_urls, file_size_bytes,
-    format_post_metadata, is_bluesky_url, is_fanbox_url, is_fantia_url, is_instagram_url, is_misskey_url, is_pixiv_url, mb_to_bytes, normalize_cookie_browser,
+    format_post_metadata, is_bluesky_url, is_danbooru_url, is_fanbox_url, is_fantia_url, is_instagram_url, is_misskey_url, is_pixiv_url, mb_to_bytes, normalize_cookie_browser,
     normalize_cookie_browsers, normalize_display_settings, resolve_display_settings, should_ignore_bot_message,
     message_text_for_url_detection, positive_int, looks_like_auth_error,
     browser_cookie_lock_guidance, find_default_cookie_file, normalize_channel_bool_overrides,
@@ -666,6 +666,73 @@ def _download_bluesky_with_gallery_dl(
     return selected, metadata, media_type
 
 
+def _read_danbooru_sidecar_metadata(output_dir: Path) -> dict[str, Any]:
+    """Read gallery-dl sidecar metadata for a Danbooru post."""
+    for path in sorted(output_dir.rglob("*.json"), key=lambda p: p.name.casefold()):
+        try:
+            with path.open("r", encoding="utf-8") as fp:
+                data = json.load(fp)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            data = data[0]
+        if not isinstance(data, dict):
+            continue
+        artist = data.get("tag_string_artist") or data.get("artist")
+        source = data.get("source")
+        metadata: dict[str, Any] = {"platform": "Danbooru"}
+        if isinstance(artist, str) and artist.strip():
+            metadata["uploader"] = artist.strip().replace("_", " ")
+        if isinstance(source, str) and source.strip():
+            metadata["description"] = source.strip()
+        return metadata
+    return {"platform": "Danbooru"}
+
+
+def _download_danbooru_with_gallery_dl(
+    url: str,
+    output_dir: Path,
+    config: dict[str, Any],
+    logger: logging.Logger,
+) -> tuple[list[Path], dict[str, Any], str]:
+    """Download one Danbooru post's media with gallery-dl (no account)."""
+    media_dir = output_dir / "danbooru_media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    command = [
+        sys.executable, "-m", "gallery_dl", "--config-ignore",
+        "--quiet", "--no-mtime", "--no-part", "--windows-filenames",
+        "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M",
+        "--write-metadata", url,
+    ]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=240, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("gallery-dlがインストールされていません。setup.bat または update.bat を実行してください。") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Danbooruのメディア取得がタイムアウトしました。") from exc
+    media_paths = [
+        path for path in media_dir.rglob("*")
+        if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
+        and not path.name.lower().endswith((".part", ".tmp"))
+        and path.stat().st_size > 0
+    ]
+    if result.returncode != 0:
+        stderr_text = result.stderr or ""
+        logger.warning("Danbooru gallery-dl取得失敗 (終了コード=%s): %s", result.returncode, stderr_text[-1200:])
+        if not media_paths:
+            diagnostic = safe_exception_summary(RuntimeError(stderr_text or "gallery-dlからファイルが返りませんでした"), 600)
+            raise RuntimeError(f"Danbooru取得失敗 (gallery-dl終了コード {result.returncode}): {diagnostic}")
+    if not media_paths:
+        raise FileNotFoundError("Danbooruから添付できる画像・動画を取得できませんでした。logs/bot.log を確認してください。")
+    metadata = _read_danbooru_sidecar_metadata(media_dir)
+    selected, media_type = _choose_media_files(media_paths)
+    return selected, metadata, media_type
+
+
 def _read_fantia_fanbox_sidecar_metadata(output_dir: Path, platform: str) -> dict[str, Any]:
     """Read the first gallery-dl metadata sidecar for a Fantia/FANBOX post.
 
@@ -1098,7 +1165,7 @@ def download_media_sync(
     ffmpeg_path: str | None,
     logger: logging.Logger,
 ) -> tuple[list[Path], dict[str, Any], str]:
-    """Download Misskey.io, Pixiv, Bluesky, Fantia, FANBOX, Instagram, or X media using the corresponding extractor."""
+    """Download Misskey.io, Pixiv, Bluesky, Fantia, FANBOX, Danbooru, Instagram, or X media using the corresponding extractor."""
     if is_misskey_url(url):
         return _download_misskey_with_api(url, output_dir, config, logger)
     if is_pixiv_url(url):
@@ -1109,6 +1176,8 @@ def download_media_sync(
         return _download_fantia_with_gallery_dl(url, output_dir, config, logger)
     if is_fanbox_url(url):
         return _download_fanbox_with_gallery_dl(url, output_dir, config, logger)
+    if is_danbooru_url(url):
+        return _download_danbooru_with_gallery_dl(url, output_dir, config, logger)
     # Instagram falls through to the yt-dlp path below (with the gallery-dl
     # image fallback); browser cookies are reused the same way as for X.
 

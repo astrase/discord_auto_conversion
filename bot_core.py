@@ -25,6 +25,8 @@ _INSTAGRAM_USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
 _INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
 _FANTIA_ID_RE = re.compile(r"^[0-9]{1,25}$")
 _FANTIA_HOSTS = {"fantia.jp", "www.fantia.jp"}
+_DANBOORU_ID_RE = re.compile(r"^[0-9]{1,25}$")
+_DANBOORU_HOSTS = {"danbooru.donmai.us"}
 _FANBOX_CREATOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _FANBOX_POST_ID_RE = re.compile(r"^[0-9]{1,25}$")
 # Subdomains that belong to FANBOX itself, never to a creator page.
@@ -653,8 +655,36 @@ def normalize_fanbox_url(candidate: str) -> tuple[str, str] | None:
     return f"https://www.fanbox.cc/@{creator}/posts/{post_id}", f"fanbox_{creator}_{post_id}"
 
 
+def normalize_danbooru_url(candidate: str) -> tuple[str, str] | None:
+    """Validate a single Danbooru post URL and return its canonical URL/key.
+
+    Both danbooru.donmai.us/posts/<id> and the legacy
+    danbooru.donmai.us/post/show/<id> forms are accepted. Tag listing and
+    search pages are intentionally excluded to prevent bulk downloads.
+    """
+    candidate = candidate.strip().rstrip(_TRAILING_PUNCTUATION)
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or host not in _DANBOORU_HOSTS:
+            return None
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return None
+    except ValueError:
+        return None
+    parts = [part for part in parsed.path.split("/") if part]
+    post_id: str | None = None
+    if len(parts) == 2 and parts[0].lower() == "posts":
+        post_id = parts[1]
+    elif len(parts) == 3 and parts[0].lower() == "post" and parts[1].lower() == "show":
+        post_id = parts[2]
+    if post_id is None or not _DANBOORU_ID_RE.fullmatch(post_id):
+        return None
+    return f"https://danbooru.donmai.us/posts/{post_id}", f"danbooru_{post_id}"
+
+
 def normalize_media_url(candidate: str) -> tuple[str, str] | None:
-    """Validate a supported X/Twitter, Pixiv, Misskey.io, Bluesky, Instagram, Fantia, or FANBOX media URL."""
+    """Validate a supported X/Twitter, Pixiv, Misskey.io, Bluesky, Instagram, Fantia, FANBOX, or Danbooru media URL."""
     normalized_x = normalize_x_url(candidate)
     if normalized_x is not None:
         return normalized_x
@@ -673,7 +703,10 @@ def normalize_media_url(candidate: str) -> tuple[str, str] | None:
     normalized_fantia = normalize_fantia_url(candidate)
     if normalized_fantia is not None:
         return normalized_fantia
-    return normalize_fanbox_url(candidate)
+    normalized_fanbox = normalize_fanbox_url(candidate)
+    if normalized_fanbox is not None:
+        return normalized_fanbox
+    return normalize_danbooru_url(candidate)
 
 
 def is_misskey_url(url: str) -> bool:
@@ -725,8 +758,16 @@ def is_fanbox_url(url: str) -> bool:
         return False
 
 
+def is_danbooru_url(url: str) -> bool:
+    """Return whether a previously validated URL belongs to Danbooru."""
+    try:
+        return (urlsplit(url).hostname or "").lower() in _DANBOORU_HOSTS
+    except ValueError:
+        return False
+
+
 def extract_media_urls(text: str) -> list[tuple[str, str]]:
-    """Extract unique supported X, Pixiv, Misskey.io, Bluesky, Instagram, Fantia, and FANBOX links in message order."""
+    """Extract unique supported X, Pixiv, Misskey.io, Bluesky, Instagram, Fantia, FANBOX, and Danbooru links in message order."""
     found: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
     for match in _URL_CANDIDATE_RE.finditer(text or ""):

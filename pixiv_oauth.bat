@@ -18,7 +18,7 @@ echo.
 set "OAUTH_RC=%ERRORLEVEL%"
 echo.
 if not "%OAUTH_RC%"=="0" (
-  echo [ERROR] Pixiv OAuth failed. Check the messages above and README_ja.md.
+  echo [ERROR] Pixiv OAuth failed. Check the messages above and README.md.
 ) else (
   echo Copy the refresh token shown above into .env as PIXIV_REFRESH_TOKEN=YOUR_TOKEN
   echo Do not paste the token into Discord or config.json.

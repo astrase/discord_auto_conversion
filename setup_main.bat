@@ -78,7 +78,7 @@ echo [INFO] Checking FFmpeg and FFprobe...
 where ffmpeg >nul 2>&1
 if errorlevel 1 (
   echo [WARN] FFmpeg is not on PATH. Compression and merging require FFmpeg.
-  echo See the FFmpeg setup section in README_ja.md.
+  echo See the FFmpeg setup section in README.md.
 ) else (
   ffmpeg -version 2>nul | findstr /B /C:"ffmpeg version"
 )
@@ -87,7 +87,7 @@ if errorlevel 1 echo [WARN] FFprobe is not on PATH. Configure its path in config
 
 echo.
 echo Setup tasks completed successfully.
-echo Read README_ja.md and configure config.json and .env before running start.bat.
+echo Read README.md and configure config.json and .env before running start.bat.
 exit /b 0
 
 :fail

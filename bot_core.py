@@ -803,6 +803,29 @@ def classify_media_paths(paths: list[str | Path]) -> str:
 DISCORD_MAX_ATTACHMENTS_PER_MESSAGE = 10
 
 
+def natural_sort_key(name: str) -> tuple:
+    """Sort key that orders embedded numbers numerically (2 before 10).
+
+    gallery-dl names FANBOX files "{id}_{num}" with an unpadded num, so a
+    plain lexical sort would send page 10 before page 2 in posts with
+    11 or more images.
+    """
+    parts = re.split(r"(\d+)", str(name).casefold())
+    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in parts)
+
+
+def sidecar_is_cover_image(data: object) -> bool:
+    """True if a gallery-dl metadata sidecar marks the file as a cover.
+
+    FANBOX yields the post's cover image first (isCoverImage) and Fantia
+    yields the post thumbnail first (content_category == "thumb"); both
+    duplicate the post body, so the bot drops them when body media exists.
+    """
+    if not isinstance(data, dict):
+        return False
+    return data.get("isCoverImage") is True or data.get("content_category") == "thumb"
+
+
 def chunk_attachments(items: list, size: int = DISCORD_MAX_ATTACHMENTS_PER_MESSAGE) -> list[list]:
     """Split attachments into Discord-sized groups, preserving order.
 
@@ -1011,3 +1034,401 @@ def split_message_content(content: str, limit: int = 2000) -> list[str]:
     if rest:
         chunks.append(rest)
     return chunks
+
+
+# ---------------------------------------------------------------------------
+# Continuous server sync (/sync_add, /sync_remove, /sync_list)
+#
+# A sync mapping copies every new message from a source guild to the
+# same-named channels of a target guild, through webhooks. The canonical
+# config form is:
+#   [{"source_guild_id": 111, "target_guild_id": 222,
+#     "channels": {"<source_channel_id>": <target_channel_id>, ...}}]
+# Channel keys are strings because JSON object keys always are.
+# ---------------------------------------------------------------------------
+
+_SYNC_SOURCE_GUILD_KEYS = ("source_guild_id", "source_server_id", "source_id", "from_guild_id", "from_server_id")
+_SYNC_TARGET_GUILD_KEYS = ("target_guild_id", "target_server_id", "target_id", "to_guild_id", "to_server_id", "destination_guild_id")
+_SYNC_CHANNEL_KEYS = ("channels", "channel_pairs", "channel_mappings", "channel_map", "pairs", "mappings")
+_SYNC_SOURCE_CHANNEL_KEYS = ("source_channel_id", "source_id", "from_channel_id", "source")
+_SYNC_TARGET_CHANNEL_KEYS = ("target_channel_id", "target_id", "to_channel_id", "target", "destination_channel_id")
+
+
+def _sync_positive_id(value: object) -> int | None:
+    """Return value as a positive Discord ID, or None if it is not one."""
+    if isinstance(value, bool):
+        return None
+    try:
+        converted = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return converted if converted > 0 else None
+
+
+def _sync_first_id(mapping: dict, keys: tuple[str, ...]) -> int | None:
+    for key in keys:
+        if key in mapping:
+            found = _sync_positive_id(mapping.get(key))
+            if found is not None:
+                return found
+    return None
+
+
+def _normalize_sync_channels(value: object) -> dict[str, int]:
+    """Normalize channel pairs from dict or list form; drop invalid pairs."""
+    pairs: dict[str, int] = {}
+
+    def add(source: object, target: object) -> None:
+        source_id = _sync_positive_id(source)
+        target_id = _sync_positive_id(target)
+        if source_id is None or target_id is None or source_id == target_id:
+            return
+        pairs.setdefault(str(source_id), target_id)
+
+    if isinstance(value, dict):
+        for source, target in value.items():
+            add(source, target)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, dict):
+                add(
+                    _sync_first_id(item, _SYNC_SOURCE_CHANNEL_KEYS),
+                    _sync_first_id(item, _SYNC_TARGET_CHANNEL_KEYS),
+                )
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                add(item[0], item[1])
+    return pairs
+
+
+def normalize_sync_mappings(value: object) -> list[dict[str, object]]:
+    """Validate ``sync_mappings`` from config.json without ever raising.
+
+    Older builds stored the same information under slightly different key
+    names (``source_server_id``, ``channel_pairs`` as a list of pairs, a
+    dict keyed by source guild, ...). Those forms are accepted and
+    rewritten to the canonical form so an existing config keeps working.
+    Anything unrecognized is dropped instead of crashing startup; the
+    admin can re-run /sync_add to recreate a dropped mapping.
+    """
+    entries: list[object] = []
+    if isinstance(value, (list, tuple)):
+        entries = list(value)
+    elif isinstance(value, dict):
+        # {"<source_guild_id>": {...}, ...} or a single mapping object.
+        if _sync_first_id(value, _SYNC_SOURCE_GUILD_KEYS) is not None:
+            entries = [value]
+        else:
+            for key, item in value.items():
+                if isinstance(item, dict):
+                    merged = dict(item)
+                    merged.setdefault("source_guild_id", key)
+                    entries.append(merged)
+
+    normalized: list[dict[str, object]] = []
+    by_guild_pair: dict[tuple[int, int], dict[str, object]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        source_guild_id = _sync_first_id(entry, _SYNC_SOURCE_GUILD_KEYS)
+        target_guild_id = _sync_first_id(entry, _SYNC_TARGET_GUILD_KEYS)
+        if source_guild_id is None or target_guild_id is None:
+            continue
+        if source_guild_id == target_guild_id:
+            continue
+        channels: dict[str, int] = {}
+        for key in _SYNC_CHANNEL_KEYS:
+            if key in entry:
+                channels = _normalize_sync_channels(entry.get(key))
+                if channels:
+                    break
+        if not channels:
+            continue
+        existing = by_guild_pair.get((source_guild_id, target_guild_id))
+        if existing is None:
+            mapping: dict[str, object] = {
+                "source_guild_id": source_guild_id,
+                "target_guild_id": target_guild_id,
+                "channels": dict(channels),
+            }
+            by_guild_pair[(source_guild_id, target_guild_id)] = mapping
+            normalized.append(mapping)
+        else:
+            merged_channels = existing["channels"]
+            assert isinstance(merged_channels, dict)
+            for source_channel, target_channel in channels.items():
+                merged_channels.setdefault(source_channel, target_channel)
+    return normalized
+
+
+def _sync_channel_key(descriptor: dict) -> tuple[str, str]:
+    category = str(descriptor.get("category") or "").strip().lower()
+    name = str(descriptor.get("name") or "").strip().lower()
+    return (category, name)
+
+
+def build_sync_channel_pairs(
+    source_channels: list[dict],
+    target_channels: list[dict],
+) -> tuple[dict[str, int], list[str]]:
+    """Pair same-named channels (category name + channel name).
+
+    Descriptors are ``{"id", "name", "category", "position",
+    "category_position"}`` dicts so this stays testable without Discord
+    objects. Duplicate names pair up in position order, mirroring
+    /clone_server. Returns ``(channels, unmatched_target_names)`` where
+    ``channels`` maps source channel ID (string) to target channel ID.
+    """
+
+    def sort_key(descriptor: dict) -> tuple[int, int]:
+        try:
+            category_position = int(descriptor.get("category_position", -1))
+        except (TypeError, ValueError):
+            category_position = -1
+        try:
+            position = int(descriptor.get("position", 0))
+        except (TypeError, ValueError):
+            position = 0
+        return (category_position, position)
+
+    sources_by_key: dict[tuple[str, str], list[dict]] = {}
+    for descriptor in sorted(source_channels, key=sort_key):
+        if _sync_positive_id(descriptor.get("id")) is None:
+            continue
+        sources_by_key.setdefault(_sync_channel_key(descriptor), []).append(descriptor)
+
+    channels: dict[str, int] = {}
+    unmatched: list[str] = []
+    for descriptor in sorted(target_channels, key=sort_key):
+        target_id = _sync_positive_id(descriptor.get("id"))
+        if target_id is None:
+            continue
+        candidates = sources_by_key.get(_sync_channel_key(descriptor))
+        if candidates:
+            source_id = _sync_positive_id(candidates.pop(0).get("id"))
+            if source_id is not None and source_id != target_id:
+                channels.setdefault(str(source_id), target_id)
+                continue
+        unmatched.append(str(descriptor.get("name") or target_id))
+    return channels, unmatched
+
+
+def sync_target_channel_ids(
+    mappings: list[dict[str, object]],
+    guild_id: int | None,
+    channel_id: int | None,
+) -> list[int]:
+    """Target channel IDs a message in (guild_id, channel_id) syncs to."""
+    if guild_id is None or channel_id is None:
+        return []
+    targets: list[int] = []
+    for mapping in mappings or []:
+        if mapping.get("source_guild_id") != guild_id:
+            continue
+        channels = mapping.get("channels")
+        if not isinstance(channels, dict):
+            continue
+        target_id = _sync_positive_id(channels.get(str(channel_id)))
+        if target_id is not None and target_id != channel_id and target_id not in targets:
+            targets.append(target_id)
+    return targets
+
+
+def is_sync_target_channel(
+    mappings: list[dict[str, object]],
+    guild_id: int | None,
+    channel_id: int | None,
+) -> bool:
+    """True if the channel receives synced copies (loop prevention).
+
+    Messages posted in a target channel are never forwarded, so a copy
+    can never bounce back or chain into another mapping.
+    """
+    if guild_id is None or channel_id is None:
+        return False
+    for mapping in mappings or []:
+        if mapping.get("target_guild_id") != guild_id:
+            continue
+        channels = mapping.get("channels")
+        if isinstance(channels, dict) and channel_id in channels.values():
+            return True
+    return False
+
+
+def decide_sync_action(
+    *,
+    has_sync_targets: bool,
+    in_sync_target_channel: bool,
+    is_own_message: bool,
+    is_system_message: bool,
+    conversion_will_run: bool,
+) -> str:
+    """Decide what continuous sync does with a new source message.
+
+    Returns "ignore", "forward" (copy it now), or "hold" (wait for the
+    link conversion result). The bot's own messages (progress/failure
+    notices) are never synced; converted posts are synced separately
+    once conversion finishes. Other bots' and webhooks' messages are
+    forwarded like human messages.
+    """
+    if not has_sync_targets or in_sync_target_channel:
+        return "ignore"
+    if is_own_message or is_system_message:
+        return "ignore"
+    if conversion_will_run:
+        return "hold"
+    return "forward"
+
+
+def resolve_held_sync_action(
+    *,
+    expected: int,
+    queued: int,
+    successes: int,
+    converted_count: int,
+) -> str:
+    """Decide what to sync after a held link message was converted.
+
+    All links converted: sync only the converted posts (the original
+    link message is deleted on success, so syncing it too would leave a
+    bare link next to the media). Some links failed and the original
+    stays: sync the original so no link is lost, plus any converted
+    posts that did succeed.
+    """
+    if expected > 0 and queued == expected and successes == expected:
+        return "converted_only" if converted_count > 0 else "original_only"
+    if converted_count > 0:
+        return "original_and_converted"
+    return "original_only"
+
+
+def can_read_source_channel(
+    *,
+    is_member: bool,
+    view_channel: bool,
+    read_message_history: bool,
+    is_guild_owner: bool = False,
+    is_administrator: bool = False,
+) -> bool:
+    """Decide whether a user may copy from a source channel.
+
+    The invoking user must belong to the source guild and be able to
+    view the channel and read its history there. Guild owners and
+    administrators bypass channel permission overwrites in Discord
+    (``permissions_for`` already reports every permission for them),
+    so they pass as long as they are members. Non-members never pass,
+    even if stale permission flags say otherwise.
+    """
+    if not is_member:
+        return False
+    if is_guild_owner or is_administrator:
+        return True
+    return bool(view_channel and read_message_history)
+
+
+def partition_channel_pairs_by_readable(
+    pairs: dict[str, int],
+    readable_source_ids: object,
+) -> tuple[dict[str, int], int]:
+    """Split source->target channel pairs by source readability.
+
+    ``readable_source_ids`` is any container of source channel IDs
+    (ints or numeric strings) the invoking user can read. Returns
+    ``(kept_pairs, excluded_count)``; excluded channels are reported
+    by count only so their names never leak to a user who cannot
+    see them.
+    """
+    readable: set[int] = set()
+    try:
+        iterator = iter(readable_source_ids)  # type: ignore[arg-type]
+    except TypeError:
+        iterator = iter(())
+    for value in iterator:
+        channel_id = _sync_positive_id(value)
+        if channel_id is not None:
+            readable.add(channel_id)
+    kept: dict[str, int] = {}
+    excluded = 0
+    for source_id, target_id in (pairs or {}).items():
+        parsed = _sync_positive_id(source_id)
+        if parsed is not None and parsed in readable:
+            kept[str(parsed)] = target_id
+        else:
+            excluded += 1
+    return kept, excluded
+
+
+PLACEHOLDER_TOKENS = frozenset({
+    "PASTE_YOUR_DISCORD_BOT_TOKEN_HERE",
+    # Earlier .env.example placeholder; treat as unset too so a copied
+    # but unedited .env is reported as 未設定 instead of login failure.
+    "your-discord-bot-token-here",
+})
+
+
+def is_placeholder_token(value: object) -> bool:
+    """True when a token value is empty or still an .env.example placeholder."""
+    return not str(value or "").strip() or str(value).strip() in PLACEHOLDER_TOKENS
+
+
+# Quoted Windows path first (may contain spaces), then unquoted paths.
+_QUOTED_WINDOWS_PATH_RE = re.compile(
+    r"""(['"])(?:[A-Za-z]:[\\/]|\\\\)[^'"]*\1"""
+)
+_WINDOWS_PATH_RE = re.compile(
+    r"(?:\b[A-Za-z]:[\\/]|\\\\)[^\s\"'<>|]+"
+)
+# Unquoted UNC path with spaces in folder names, e.g.
+# \\server\share\a b\c.mp4 : the general pattern stops at the first
+# space, leaving "b\c.mp4" behind. Middle segments may contain spaces
+# (each is terminated by the next separator); the final segment may
+# contain one space only when it ends in a file extension, so normal
+# prose after the path ("...c.mp4 retry later") is not swallowed.
+# Tradeoff: a final folder segment with spaces and no extension
+# (\\server\share\my folder) still leaves its tail behind.
+_UNC_SPACE_PATH_RE = re.compile(
+    r"\\\\[^\s\\/'\"<>|:]+(?:\\[^\\/'\"<>|:\r\n]+?)*"
+    r"\\[^\s\\/'\"<>|:]+(?: [^\s\\/'\"<>|:]+\.[A-Za-z0-9]{1,10})?"
+)
+_UNIX_HOME_PATH_RE = re.compile(
+    r"(?:/(?:home|Users)/[^\s\"'<>|]+|~[A-Za-z0-9_.-]*/[^\s\"'<>|]*)"
+)
+
+# Unquoted C:\\Users\\<name with spaces>\\... : the general Windows path
+# pattern stops at the first space, leaving "Smith\\bot\\..." behind.
+# Mask the user segment (spaces included, up to the next separator) first;
+# the general pattern then collapses the whole path to [path].
+_WINDOWS_USER_SEGMENT_RE = re.compile(
+    r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\r\n\"'<>|]+"
+)
+_AUTHORIZATION_RE = re.compile(
+    r"(?i)(\bauthorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s&,;]+"
+    r"|((?i:\bauthorization)\s*[:=]\s*)[^\s&,;]+"
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)(\b(?:ct0|auth_token|oauth_token|access_token|refresh_token"
+    r"|pixiv_refresh_token|discord_bot_token|client_secret|api_key|apikey"
+    r"|token|cookie|password|secret)\s*[:=]\s*)[^&\s,;]+"
+)
+
+
+def redact_sensitive_text(text: object) -> str:
+    """Mask token-like values and local filesystem paths in error text.
+
+    Used before any exception detail is shown in Discord, so a raw
+    ``OSError`` cannot leak the Windows username or folder layout of
+    the PC running the bot. Full detail stays in the local log.
+    """
+    message = str(text or "")
+    message = re.sub(
+        r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+", r"\1[REDACTED]", message
+    )
+    message = _AUTHORIZATION_RE.sub(
+        lambda m: (m.group(1) or m.group(2)) + "[REDACTED]", message
+    )
+    message = _SECRET_VALUE_RE.sub(r"\1[REDACTED]", message)
+    message = _WINDOWS_USER_SEGMENT_RE.sub(r"\1[user]", message)
+    message = _QUOTED_WINDOWS_PATH_RE.sub("[path]", message)
+    message = _UNC_SPACE_PATH_RE.sub("[path]", message)
+    message = _WINDOWS_PATH_RE.sub("[path]", message)
+    message = _UNIX_HOME_PATH_RE.sub("[path]", message)
+    return message

@@ -11,7 +11,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,7 +39,11 @@ from bot_core import (
     message_text_for_url_detection, positive_int, looks_like_auth_error,
     browser_cookie_lock_guidance, find_default_cookie_file, normalize_channel_bool_overrides,
     resolve_channel_bool_setting, write_config_json, sanitize_webhook_username, split_message_content,
-    chunk_attachments,
+    chunk_attachments, natural_sort_key, sidecar_is_cover_image,
+    normalize_sync_mappings, build_sync_channel_pairs, sync_target_channel_ids,
+    is_sync_target_channel, decide_sync_action, resolve_held_sync_action,
+    can_read_source_channel, partition_channel_pairs_by_readable,
+    redact_sensitive_text, is_placeholder_token,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -113,6 +116,11 @@ def read_config() -> dict[str, Any]:
         if channel_id not in normalized_ids:
             normalized_ids.append(channel_id)
     config["monitored_channel_ids"] = normalized_ids
+
+    # Continuous server sync mappings (/sync_add). Unknown or legacy forms
+    # are normalized/dropped here instead of crashing startup; a dropped
+    # mapping can be recreated with /sync_add.
+    config["sync_mappings"] = normalize_sync_mappings(config.get("sync_mappings", []))
 
     config["max_concurrent_downloads"] = min(8, positive_int(config.get("max_concurrent_downloads"), 2))
     config["max_queue_size"] = min(500, positive_int(config.get("max_queue_size"), 20))
@@ -296,12 +304,15 @@ def cookie_source_label(source: tuple[str, str]) -> str:
 
 
 def safe_exception_summary(exc: BaseException, limit: int = 600) -> str:
-    """Return a concise download error for Discord without leaking cookie/token values."""
+    """Return a concise error for Discord without leaking secrets or paths.
+
+    Token-like values and local filesystem paths (which contain the
+    Windows username) are masked by redact_sensitive_text(); the full
+    exception remains available in the local log.
+    """
     message = str(exc).replace("\r", " ").replace("\n", " ")
     message = re.sub(r"\s+", " ", message).strip()
-    # Defense in depth in case a third-party error includes sensitive auth values.
-    message = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+", r"\1[REDACTED]", message)
-    message = re.sub(r"(?i)(\b(?:ct0|auth_token|oauth_token|access_token|refresh_token|cookie|password)=)[^&\s]+", r"\1[REDACTED]", message)
+    message = redact_sensitive_text(message)
     return (message or type(exc).__name__)[:limit]
 
 
@@ -365,7 +376,8 @@ def _choose_media_files(paths: list[Path]) -> tuple[list[Path], str]:
         choices.sort(key=lambda path: path.stat().st_size, reverse=True)
         return choices[:1], media_type
     choices = [path for path in paths if path.suffix.lower() in IMAGE_EXTENSIONS]
-    choices.sort(key=lambda path: path.name.casefold())
+    # Natural sort: gallery-dl page numbers are unpadded (…_2 before …_10).
+    choices.sort(key=lambda path: natural_sort_key(path.name))
     # More than 10 images are fine: the upload step splits them into
     # sequential messages of at most 10 attachments each.
     return choices, media_type
@@ -704,6 +716,30 @@ def _read_fantia_fanbox_sidecar_metadata(output_dir: Path, platform: str) -> dic
     return {"platform": platform}
 
 
+def _drop_cover_images(media_paths: list[Path]) -> list[Path]:
+    """Remove cover/thumbnail images gallery-dl yields ahead of the body.
+
+    Each downloaded file has a "<filename>.json" metadata sidecar; FANBOX
+    marks its cover with isCoverImage and Fantia its thumbnail with
+    content_category == "thumb". If the cover is the only file (e.g. a
+    text article), it is kept so the post still converts to something.
+    """
+    if len(media_paths) <= 1:
+        return media_paths
+    kept: list[Path] = []
+    for path in media_paths:
+        sidecar = path.with_name(path.name + ".json")
+        is_cover = False
+        try:
+            with sidecar.open("r", encoding="utf-8") as fp:
+                is_cover = sidecar_is_cover_image(json.load(fp))
+        except (OSError, json.JSONDecodeError):
+            is_cover = False
+        if not is_cover:
+            kept.append(path)
+    return kept or media_paths
+
+
 def _download_fantia_fanbox_with_gallery_dl(
     url: str,
     output_dir: Path,
@@ -766,7 +802,7 @@ def _download_fantia_fanbox_with_gallery_dl(
             if source_kind != "anonymous":
                 logger.info("%s用Cookieでの取得に成功しました (source=%s)。Cookie値は記録しません。", platform, source_label)
             metadata = _read_fantia_fanbox_sidecar_metadata(media_dir, platform)
-            selected, media_type = _choose_media_files(media_paths)
+            selected, media_type = _choose_media_files(_drop_cover_images(media_paths))
             return selected, metadata, media_type
         if media_paths and partial is None:
             # Remember a partial result in case every later source fails,
@@ -783,7 +819,7 @@ def _download_fantia_fanbox_with_gallery_dl(
     if partial is not None:
         media_paths, media_dir = partial
         metadata = _read_fantia_fanbox_sidecar_metadata(media_dir, platform)
-        selected, media_type = _choose_media_files(media_paths)
+        selected, media_type = _choose_media_files(_drop_cover_images(media_paths))
         return selected, metadata, media_type
     diagnostic = safe_exception_summary(RuntimeError(last_error), 600)
     raise RuntimeError(
@@ -1528,6 +1564,13 @@ class XVideoBot(discord.Client):
         self._register_duplicate_commands()
         self._clone_running = False
         self._register_clone_commands()
+        # Continuous sync mappings, already normalized by read_config();
+        # normalize again so a hand-built config cannot break forwarding.
+        self.sync_mappings: list[dict[str, Any]] = normalize_sync_mappings(
+            config.get("sync_mappings", [])
+        )
+        config["sync_mappings"] = self.sync_mappings
+        self._register_sync_commands()
 
     def _register_channel_commands(self) -> None:
         """Register administrator-only slash commands for runtime channel management."""
@@ -2120,6 +2163,16 @@ class XVideoBot(discord.Client):
                     ephemeral=True,
                 )
                 return
+            if source.guild.id == guild.id and isinstance(interaction.user, discord.Member):
+                source_member = interaction.user
+            else:
+                source_member = await self._resolve_source_member(source.guild, interaction.user.id)
+            if not self._member_can_read_source_channel(source_member, source):
+                await interaction.response.send_message(
+                    "コピー元チャンネルを読む権限がありません。複製できるのは、コピー元サーバーのメンバーで、そのチャンネルを表示でき、メッセージ履歴を読める場合だけです。",
+                    ephemeral=True,
+                )
+                return
             if limit < 0:
                 await interaction.response.send_message("limit は0以上にしてください（0=全件）。", ephemeral=True)
                 return
@@ -2155,34 +2208,37 @@ class XVideoBot(discord.Client):
                 await interaction.response.send_message("limit は0以上にしてください（0=全件）。", ephemeral=True)
                 return
 
-            def channel_key(channel: discord.TextChannel) -> tuple[str, str]:
-                category = channel.category
-                return ((category.name.strip().lower() if category else ""), channel.name.strip().lower())
-
-            sources_by_key: dict[tuple[str, str], list[discord.TextChannel]] = {}
-            for source_channel in sorted(source_guild.text_channels, key=lambda c: (c.category.position if c.category else -1, c.position)):
-                sources_by_key.setdefault(channel_key(source_channel), []).append(source_channel)
-
+            source_member = await self._resolve_source_member(source_guild, interaction.user.id)
+            channel_pairs, unmatched, excluded_count = self._readable_source_pairs(
+                source_guild, guild, source_member
+            )
             pairs: list[tuple[discord.TextChannel, discord.TextChannel]] = []
-            unmatched: list[str] = []
-            for dest in sorted(guild.text_channels, key=lambda c: (c.category.position if c.category else -1, c.position)):
-                candidates = sources_by_key.get(channel_key(dest))
-                if candidates:
-                    pairs.append((candidates.pop(0), dest))
-                else:
-                    unmatched.append(dest.name)
+            for source_id, target_id in channel_pairs.items():
+                source_channel = source_guild.get_channel(int(source_id))
+                dest = guild.get_channel(target_id)
+                if isinstance(source_channel, discord.TextChannel) and isinstance(dest, discord.TextChannel):
+                    pairs.append((source_channel, dest))
             if not pairs:
-                await interaction.response.send_message(
-                    "同名チャンネルが1つも見つかりませんでした。先にサーバーテンプレートで構造を複製してから実行してください。",
-                    ephemeral=True,
-                )
+                if excluded_count:
+                    await interaction.response.send_message(
+                        f"複製できるチャンネルがありませんでした。同名チャンネルはありますが、コピー元で読める権限がないため{excluded_count}件が対象外です。コピー元サーバーのメンバーで、チャンネル表示とメッセージ履歴の閲覧ができる場合だけ複製できます。",
+                        ephemeral=True,
+                    )
+                else:
+                    await interaction.response.send_message(
+                        "同名チャンネルが1つも見つかりませんでした。先にサーバーテンプレートで構造を複製してから実行してください。",
+                        ephemeral=True,
+                    )
                 return
-            await self._run_clone(interaction, pairs, limit, unmatched_names=unmatched)
+            await self._run_clone(
+                interaction, pairs, limit,
+                unmatched_names=unmatched, excluded_count=excluded_count,
+            )
 
         clone_channel = discord.app_commands.guild_only()(clone_channel)
         clone_channel = discord.app_commands.default_permissions(manage_guild=True)(clone_channel)
         clone_channel = discord.app_commands.describe(
-            source_channel_id="コピー元チャンネルのID（Botが参加しているサーバーなら別サーバーでも可）",
+            source_channel_id="コピー元チャンネルのID（自分が読めるチャンネルだけ複製できます）",
             target="コピー先チャンネル。省略するとコマンドを実行したチャンネルです。",
             limit="コピーする直近の件数。0=全件（既定0）",
         )(clone_channel)
@@ -2223,68 +2279,96 @@ class XVideoBot(discord.Client):
             self.logger.exception("複製用Webhookの取得/作成に失敗しました (channel_id=%s)", target.id)
             return None
 
+    @staticmethod
+    def _channel_descriptor(channel: discord.TextChannel) -> dict[str, Any]:
+        """Plain-data channel description for build_sync_channel_pairs()."""
+        category = channel.category
+        return {
+            "id": channel.id,
+            "name": channel.name,
+            "category": category.name if category else "",
+            "position": channel.position,
+            "category_position": category.position if category else -1,
+        }
+
+    async def _send_message_via_webhook(
+        self,
+        message: discord.Message,
+        target: discord.TextChannel,
+    ) -> str:
+        """Copy one message into target through a webhook.
+
+        Shared by /clone_channel, /clone_server and continuous sync.
+        Attachments at or under the target guild's upload limit are
+        re-uploaded (10 per message); larger ones fall back to a source
+        URL line so nothing is silently lost. Returns "copied",
+        "skipped" (nothing sendable) or "failed".
+        """
+        webhook = await self._get_clone_webhook(target)
+        if webhook is None:
+            return "failed"
+        upload_limit = int(getattr(target.guild, "filesize_limit", 0) or DISCORD_STANDARD_UPLOAD_LIMIT_BYTES)
+        content = message.content or ""
+        files: list[discord.File] = []
+        fallback_urls: list[str] = []
+        for attachment in message.attachments:
+            if attachment.size and attachment.size > upload_limit:
+                fallback_urls.append(attachment.url)
+                continue
+            try:
+                files.append(await attachment.to_file(spoiler=attachment.is_spoiler()))
+            except discord.HTTPException:
+                fallback_urls.append(attachment.url)
+        if fallback_urls:
+            note = "\n".join(f"📎 {url}" for url in fallback_urls)
+            content = f"{content}\n{note}" if content else note
+        embeds = [embed for embed in message.embeds if embed.type == "rich"]
+        if not content and not files and not embeds:
+            return "skipped"
+        username = sanitize_webhook_username(getattr(message.author, "display_name", ""))
+        avatar = getattr(message.author, "display_avatar", None)
+        avatar_url = avatar.url if avatar is not None else None
+        content_chunks = split_message_content(content) or [""]
+        file_batches = chunk_attachments(files) or [[]]
+        send_count = max(len(content_chunks), len(file_batches))
+        try:
+            for index in range(send_count):
+                await webhook.send(
+                    content=content_chunks[index] if index < len(content_chunks) else "",
+                    username=username,
+                    avatar_url=avatar_url,
+                    embeds=embeds if index == 0 else [],
+                    files=file_batches[index] if index < len(file_batches) else [],
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    suppress_embeds=True,
+                    wait=False,
+                )
+        except discord.HTTPException:
+            self.logger.warning(
+                "メッセージの複製に失敗しました (source_message_id=%s, target_channel_id=%s)",
+                message.id, target.id,
+            )
+            return "failed"
+        return "copied"
+
     async def _clone_one_channel(
         self,
         source: discord.TextChannel,
         target: discord.TextChannel,
         limit: int,
     ) -> dict[str, int]:
-        """Copy one channel's history into the target via webhook.
-
-        Attachments at or under the target guild's upload limit are
-        re-uploaded; larger ones fall back to a source URL line so nothing
-        is silently lost.
-        """
+        """Copy one channel's history into the target via webhook."""
         counts = {"copied": 0, "skipped": 0, "failed": 0}
-        webhook = await self._get_clone_webhook(target)
-        if webhook is None:
+        if await self._get_clone_webhook(target) is None:
             counts["failed"] += 1
             return counts
-        upload_limit = int(getattr(target.guild, "filesize_limit", 0) or DISCORD_STANDARD_UPLOAD_LIMIT_BYTES)
         history_limit = limit if limit > 0 else None
         try:
             async for message in source.history(limit=history_limit, oldest_first=True):
                 if message.type not in (discord.MessageType.default, discord.MessageType.reply):
                     counts["skipped"] += 1
                     continue
-                content = message.content or ""
-                files: list[discord.File] = []
-                fallback_urls: list[str] = []
-                for attachment in message.attachments:
-                    if attachment.size and attachment.size > upload_limit:
-                        fallback_urls.append(attachment.url)
-                        continue
-                    try:
-                        files.append(await attachment.to_file(spoiler=attachment.is_spoiler()))
-                    except discord.HTTPException:
-                        fallback_urls.append(attachment.url)
-                if fallback_urls:
-                    note = "\n".join(f"📎 {url}" for url in fallback_urls)
-                    content = f"{content}\n{note}" if content else note
-                embeds = [embed for embed in message.embeds if embed.type == "rich"]
-                if not content and not files and not embeds:
-                    counts["skipped"] += 1
-                    continue
-                username = sanitize_webhook_username(getattr(message.author, "display_name", ""))
-                avatar = getattr(message.author, "display_avatar", None)
-                avatar_url = avatar.url if avatar is not None else None
-                chunks = split_message_content(content) or [""]
-                try:
-                    for index, chunk in enumerate(chunks):
-                        await webhook.send(
-                            content=chunk,
-                            username=username,
-                            avatar_url=avatar_url,
-                            embeds=embeds if index == 0 else [],
-                            files=files if index == 0 else [],
-                            allowed_mentions=discord.AllowedMentions.none(),
-                            suppress_embeds=True,
-                            wait=False,
-                        )
-                    counts["copied"] += 1
-                except discord.HTTPException:
-                    counts["failed"] += 1
-                    self.logger.warning("履歴メッセージの複製に失敗しました (source_message_id=%s)", message.id)
+                counts[await self._send_message_via_webhook(message, target)] += 1
         except discord.Forbidden:
             self.logger.warning("コピー元チャンネルの履歴を読めません (channel_id=%s)", source.id)
             counts["failed"] += 1
@@ -2296,6 +2380,7 @@ class XVideoBot(discord.Client):
         pairs: list[tuple[discord.TextChannel, discord.TextChannel]],
         limit: int,
         unmatched_names: list[str] | None = None,
+        excluded_count: int = 0,
     ) -> None:
         if self._clone_running:
             await interaction.response.send_message("すでに複製処理が実行中です。終わってから再実行してください。", ephemeral=True)
@@ -2319,6 +2404,8 @@ class XVideoBot(discord.Client):
                     "履歴複製チャンネル完了 source=%s target=%s counts=%s",
                     source.id, target.id, counts,
                 )
+            if excluded_count:
+                report_lines.append(f"• コピー元で読める権限がないためスキップ: {excluded_count}チャンネル")
             if unmatched_names:
                 report_lines.append("• 元に同名チャンネルがなくスキップ: " + "、".join(unmatched_names[:20]))
             summary = (
@@ -2336,6 +2423,298 @@ class XVideoBot(discord.Client):
         finally:
             self._clone_running = False
 
+
+    def _register_sync_commands(self) -> None:
+        """Register continuous-sync commands (/sync_add and friends).
+
+        Run in the target (copy-to) guild: same-named channels of the
+        source guild are paired once, saved to config.json, and every
+        new source message is then copied automatically. Past messages
+        are /clone_server's job; edits and deletions are not synced.
+        """
+
+        async def sync_add(interaction: discord.Interaction, source_server_id: str) -> None:
+            if not await self._authorize_channel_command(interaction):
+                return
+            guild = interaction.guild
+            if guild is None:
+                await interaction.response.send_message("このコマンドはサーバー内で使用してください。", ephemeral=True)
+                return
+            try:
+                source_guild_id = int(str(source_server_id).strip())
+            except ValueError:
+                await interaction.response.send_message("コピー元サーバーIDは数字で指定してください。", ephemeral=True)
+                return
+            source_guild = self.get_guild(source_guild_id)
+            if source_guild is None:
+                await interaction.response.send_message(
+                    "コピー元サーバーが見つかりません。Botがそのサーバーに参加しているか、サーバーIDが正しいか確認してください。",
+                    ephemeral=True,
+                )
+                return
+            if source_guild.id == guild.id:
+                await interaction.response.send_message("コピー元とコピー先が同じサーバーです。別のサーバーIDを指定してください。", ephemeral=True)
+                return
+            source_member = await self._resolve_source_member(source_guild, interaction.user.id)
+            channels, unmatched, excluded_count = self._readable_source_pairs(
+                source_guild, guild, source_member
+            )
+            if not channels:
+                if excluded_count:
+                    await interaction.response.send_message(
+                        f"同期できるチャンネルがありませんでした。同名チャンネルはありますが、コピー元で読める権限がないため{excluded_count}件が対象外です。コピー元サーバーのメンバーで、チャンネル表示とメッセージ履歴の閲覧ができる場合だけ同期できます。",
+                        ephemeral=True,
+                    )
+                else:
+                    await interaction.response.send_message(
+                        "同名チャンネルが1つも見つかりませんでした。先にサーバーテンプレートで構造を複製してから実行してください。",
+                        ephemeral=True,
+                    )
+                return
+
+            previous = self.sync_mappings
+            updated = [
+                mapping for mapping in previous
+                if not (mapping.get("source_guild_id") == source_guild.id
+                        and mapping.get("target_guild_id") == guild.id)
+            ]
+            updated.append({
+                "source_guild_id": source_guild.id,
+                "target_guild_id": guild.id,
+                "channels": channels,
+            })
+            self.sync_mappings = updated
+            self.config["sync_mappings"] = updated
+            try:
+                self._persist_config()
+            except (OSError, TypeError, ValueError) as exc:
+                self.sync_mappings = previous
+                self.config["sync_mappings"] = previous
+                self.logger.exception("同期設定の保存に失敗しました")
+                await interaction.response.send_message(
+                    f"config.json への保存に失敗しました: `{type(exc).__name__}`。Botフォルダーの書き込み権限と config.json の状態を確認してください。",
+                    ephemeral=True,
+                )
+                return
+
+            lines = [
+                f"✅ 継続同期を設定しました: {source_guild.name} → {guild.name}（{len(channels)}チャンネル）",
+                "以後の新規投稿が自動で複製されます。過去の投稿は `/clone_server` で複製してください。",
+                "チャンネルを追加・改名した場合は `/sync_add` を再実行してください。",
+            ]
+            if excluded_count:
+                lines.append(f"• コピー元で読める権限がないため対象外: {excluded_count}チャンネル")
+            if unmatched:
+                lines.append("• 元に同名チャンネルがなく対象外: " + "、".join(unmatched[:20]))
+            await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
+            self.logger.info(
+                "継続同期を設定しました (source_guild_id=%s, target_guild_id=%s, channels=%s, user_id=%s)",
+                source_guild.id, guild.id, len(channels), interaction.user.id,
+            )
+
+        async def sync_remove(interaction: discord.Interaction, source_server_id: str) -> None:
+            if not await self._authorize_channel_command(interaction):
+                return
+            guild = interaction.guild
+            if guild is None:
+                await interaction.response.send_message("このコマンドはサーバー内で使用してください。", ephemeral=True)
+                return
+            try:
+                source_guild_id = int(str(source_server_id).strip())
+            except ValueError:
+                await interaction.response.send_message("コピー元サーバーIDは数字で指定してください。", ephemeral=True)
+                return
+            previous = self.sync_mappings
+            updated = [
+                mapping for mapping in previous
+                if not (mapping.get("source_guild_id") == source_guild_id
+                        and mapping.get("target_guild_id") == guild.id)
+            ]
+            if len(updated) == len(previous):
+                await interaction.response.send_message(
+                    "そのサーバーからの継続同期は設定されていません。`/sync_list` で確認できます。",
+                    ephemeral=True,
+                )
+                return
+            self.sync_mappings = updated
+            self.config["sync_mappings"] = updated
+            try:
+                self._persist_config()
+            except (OSError, TypeError, ValueError) as exc:
+                self.sync_mappings = previous
+                self.config["sync_mappings"] = previous
+                self.logger.exception("同期設定の保存に失敗しました")
+                await interaction.response.send_message(
+                    f"config.json への保存に失敗しました: `{type(exc).__name__}`。Botフォルダーの書き込み権限と config.json の状態を確認してください。",
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.send_message("✅ 継続同期を解除しました。複製済みのメッセージは残ります。", ephemeral=True)
+            self.logger.info(
+                "継続同期を解除しました (source_guild_id=%s, target_guild_id=%s, user_id=%s)",
+                source_guild_id, guild.id, interaction.user.id,
+            )
+
+        async def sync_list(interaction: discord.Interaction) -> None:
+            if not await self._authorize_channel_command(interaction):
+                return
+            guild = interaction.guild
+            if guild is None:
+                await interaction.response.send_message("このコマンドはサーバー内で使用してください。", ephemeral=True)
+                return
+
+            def guild_label(guild_id: object) -> str:
+                known = self.get_guild(guild_id) if isinstance(guild_id, int) else None
+                return f"{known.name} (`{guild_id}`)" if known is not None else f"`{guild_id}`"
+
+            incoming = [m for m in self.sync_mappings if m.get("target_guild_id") == guild.id]
+            outgoing = [m for m in self.sync_mappings if m.get("source_guild_id") == guild.id]
+            if not incoming and not outgoing:
+                await interaction.response.send_message(
+                    "継続同期は設定されていません。コピー先サーバーで `/sync_add コピー元サーバーID` を実行してください。",
+                    ephemeral=True,
+                )
+                return
+            lines: list[str] = []
+            if incoming:
+                lines.append("**このサーバーへの継続同期（コピー先）**")
+                for mapping in incoming:
+                    channels = mapping.get("channels")
+                    count = len(channels) if isinstance(channels, dict) else 0
+                    lines.append(f"• {guild_label(mapping.get('source_guild_id'))} → このサーバー（{count}チャンネル）")
+            if outgoing:
+                lines.append("**このサーバーからの継続同期（コピー元）**")
+                for mapping in outgoing:
+                    channels = mapping.get("channels")
+                    count = len(channels) if isinstance(channels, dict) else 0
+                    lines.append(f"• このサーバー → {guild_label(mapping.get('target_guild_id'))}（{count}チャンネル）")
+            await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
+
+        sync_add = discord.app_commands.guild_only()(sync_add)
+        sync_add = discord.app_commands.default_permissions(manage_guild=True)(sync_add)
+        sync_add = discord.app_commands.describe(
+            source_server_id="コピー元サーバーのID（Botが参加している必要があります）",
+        )(sync_add)
+        sync_remove = discord.app_commands.guild_only()(sync_remove)
+        sync_remove = discord.app_commands.default_permissions(manage_guild=True)(sync_remove)
+        sync_remove = discord.app_commands.describe(
+            source_server_id="解除するコピー元サーバーのID",
+        )(sync_remove)
+        sync_list = discord.app_commands.guild_only()(sync_list)
+        sync_list = discord.app_commands.default_permissions(manage_guild=True)(sync_list)
+
+        self.tree.add_command(discord.app_commands.Command(
+            name="sync_add",
+            description="元サーバーの新規投稿を同名チャンネルへ自動複製し続けます（コピー先で実行）",
+            callback=sync_add,
+        ))
+        self.tree.add_command(discord.app_commands.Command(
+            name="sync_remove",
+            description="指定した元サーバーからの継続同期を解除します",
+            callback=sync_remove,
+        ))
+        self.tree.add_command(discord.app_commands.Command(
+            name="sync_list",
+            description="継続同期の設定を一覧表示します",
+            callback=sync_list,
+        ))
+
+    async def _forward_message_to_sync_targets(
+        self,
+        message: discord.Message,
+        target_channel_ids: list[int],
+    ) -> None:
+        """Copy one source message to every sync target channel."""
+        for target_id in target_channel_ids:
+            target = self.get_channel(target_id)
+            if not isinstance(target, discord.TextChannel):
+                self.logger.warning(
+                    "同期先チャンネルが見つかりません (target_channel_id=%s)。チャンネルが削除された場合は /sync_add を再実行してください。",
+                    target_id,
+                )
+                continue
+            result = await self._send_message_via_webhook(message, target)
+            if result == "failed":
+                self.logger.warning(
+                    "継続同期に失敗しました (source_message_id=%s, target_channel_id=%s)。BotのWebhook管理権限を確認してください。",
+                    message.id, target_id,
+                )
+
+    async def _resolve_source_member(
+        self, source_guild: discord.Guild, user_id: int
+    ) -> discord.Member | None:
+        """Return the invoking user's member object in the source guild.
+
+        The members intent is not enabled, so an uncached member is
+        fetched over REST; without this, copying between two of the
+        operator's own servers could be refused just because the
+        member object was not in cache. Returns None for non-members.
+        """
+        member = source_guild.get_member(user_id)
+        if member is not None:
+            return member
+        try:
+            return await source_guild.fetch_member(user_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+
+    @staticmethod
+    def _member_can_read_source_channel(
+        member: discord.Member | None, source: discord.TextChannel
+    ) -> bool:
+        """True only if the member can view and read history in source."""
+        if member is None:
+            return can_read_source_channel(
+                is_member=False, view_channel=False, read_message_history=False
+            )
+        perms = source.permissions_for(member)
+        return can_read_source_channel(
+            is_member=True,
+            view_channel=bool(perms.view_channel),
+            read_message_history=bool(perms.read_message_history),
+            is_guild_owner=(source.guild.owner_id == member.id),
+            is_administrator=bool(
+                getattr(member.guild_permissions, "administrator", False)
+            ),
+        )
+
+    def _readable_source_pairs(
+        self,
+        source_guild: discord.Guild,
+        target_guild: discord.Guild,
+        source_member: discord.Member | None,
+    ) -> tuple[dict[str, int], list[str], int]:
+        """Pair same-named channels, keeping only readable sources.
+
+        Pairing runs on readable source channels only, so a readable
+        duplicate-name channel can still pair up. Returns
+        ``(channels, unmatched_target_names, excluded_count)`` where
+        the excluded count is how many pairs were lost to missing
+        read permission; excluded channel names are never reported.
+        """
+        readable_ids = {
+            channel.id
+            for channel in source_guild.text_channels
+            if self._member_can_read_source_channel(source_member, channel)
+        }
+        all_pairs, _ = build_sync_channel_pairs(
+            [self._channel_descriptor(c) for c in source_guild.text_channels],
+            [self._channel_descriptor(c) for c in target_guild.text_channels],
+        )
+        readable_pairs, unmatched = build_sync_channel_pairs(
+            [
+                self._channel_descriptor(c)
+                for c in source_guild.text_channels
+                if c.id in readable_ids
+            ],
+            [self._channel_descriptor(c) for c in target_guild.text_channels],
+        )
+        # Belt and braces: re-check the kept pairs against the readable set.
+        channels, _dropped = partition_channel_pairs_by_readable(
+            readable_pairs, readable_ids
+        )
+        excluded_count = max(0, len(all_pairs) - len(channels))
+        return channels, unmatched, excluded_count
 
     async def _authorize_channel_command(self, interaction: discord.Interaction) -> bool:
         """Only server administrators or members with Manage Server can change channels."""
@@ -2390,6 +2769,7 @@ class XVideoBot(discord.Client):
         self.logger.info("Discordに接続しました: %s (ID: %s)", self.user, self.user.id if self.user else "?")
         await self._sync_application_commands()
         self.logger.info("監視対象チャンネルID: %s", sorted(self.monitored_ids))
+        self.logger.info("継続同期マッピング: %s件", len(self.sync_mappings))
         self.logger.info(
             "元リンク自動削除: %s",
             "有効" if self.config.get("delete_source_message_on_success", True) else "無効",
@@ -2419,18 +2799,38 @@ class XVideoBot(discord.Client):
             return
         is_own_message = bool(self.user and message.author.id == self.user.id)
         is_webhook_message = getattr(message, "webhook_id", None) is not None
-        if should_ignore_bot_message(
+        conversion_ignored = should_ignore_bot_message(
             author_is_bot=bool(getattr(message.author, "bot", False)),
             is_webhook_message=is_webhook_message,
             is_own_message=is_own_message,
-        ):
-            return
-        if message.channel.id not in self.monitored_ids:
-            return
+        )
+        in_monitored_channel = message.channel.id in self.monitored_ids
+        found: list[tuple[str, str]] = []
+        if in_monitored_channel and not conversion_ignored:
+            found = extract_media_urls(message_text_for_url_detection(message))
 
-        source_text = message_text_for_url_detection(message)
-        found = extract_media_urls(source_text)
-        if not found:
+        # Continuous sync: copy new source-guild messages to the paired
+        # target channels. A monitored link message is held until its
+        # conversion finishes (see _maybe_finalize_source_batch) so the
+        # target receives the converted post instead of a bare link; the
+        # bot's own progress/failure notices are never synced.
+        guild_id = message.guild.id if message.guild is not None else None
+        sync_targets = sync_target_channel_ids(self.sync_mappings, guild_id, message.channel.id)
+        sync_action = decide_sync_action(
+            has_sync_targets=bool(sync_targets),
+            in_sync_target_channel=is_sync_target_channel(
+                self.sync_mappings, guild_id, message.channel.id
+            ),
+            is_own_message=is_own_message,
+            is_system_message=message.type not in (
+                discord.MessageType.default, discord.MessageType.reply
+            ),
+            conversion_will_run=bool(found),
+        )
+        if sync_action == "forward":
+            await self._forward_message_to_sync_targets(message, sync_targets)
+
+        if conversion_ignored or not in_monitored_channel or not found:
             return
 
         # A source message can contain multiple X links. Keep it if any link is
@@ -2444,6 +2844,9 @@ class XVideoBot(discord.Client):
             "successes": 0,
             "can_delete": True,
             "finalized": False,
+            # Held continuous-sync targets; resolved when conversion ends.
+            "sync_target_channel_ids": sync_targets if sync_action == "hold" else [],
+            "converted_messages": [],
         }
         self._source_batches[message.id] = batch
 
@@ -2500,23 +2903,26 @@ class XVideoBot(discord.Client):
         # Remove the tracker before making Discord API calls, avoiding duplicate
         # deletion attempts if several workers finish at nearly the same time.
         self._source_batches.pop(message_id, None)
+        source_message: discord.Message = batch["message"]
         if not self.config["delete_source_message_on_success"]:
             self.logger.info("設定で元リンクの自動削除が無効です (message_id=%s)", message_id)
+            await self._sync_held_batch(batch)
             return
         if not batch["can_delete"] or batch["queued"] != batch["expected"]:
             self.logger.info(
                 "元リンクは残しました。すべてのURLを処理できていません (message_id=%s, queued=%s, expected=%s, can_delete=%s)",
                 message_id, batch["queued"], batch["expected"], batch["can_delete"],
             )
+            await self._sync_held_batch(batch)
             return
         if batch["successes"] != batch["expected"]:
             self.logger.info(
                 "元リンクは残しました。メディア投稿に失敗したURLがあります (message_id=%s, successes=%s, expected=%s)",
                 message_id, batch["successes"], batch["expected"],
             )
+            await self._sync_held_batch(batch)
             return
 
-        source_message: discord.Message = batch["message"]
         is_webhook = getattr(source_message, "webhook_id", None) is not None
         self.logger.info(
             "元リンクメッセージの削除を試みます (message_id=%s, channel_id=%s, webhook=%s)",
@@ -2546,6 +2952,32 @@ class XVideoBot(discord.Client):
                 source_message,
                 "⚠️ メディアの投稿は成功しましたが、Discord APIのエラーにより元リンクを削除できませんでした。logs/bot.log を確認してください。",
             )
+        # The original is gone (or deletion failed, which is reported
+        # above); either way the converted post is what sync sends.
+        await self._sync_held_batch(batch)
+
+    async def _sync_held_batch(self, batch: dict[str, Any]) -> None:
+        """Resolve a link message held back from continuous sync.
+
+        All links converted: sync only the converted posts. Any link
+        failed and the original remains: sync the original (so no link
+        is lost) plus the converted posts that succeeded.
+        """
+        target_ids: list[int] = batch.get("sync_target_channel_ids") or []
+        if not target_ids:
+            return
+        converted: list[discord.Message] = batch.get("converted_messages") or []
+        action = resolve_held_sync_action(
+            expected=batch["expected"],
+            queued=batch["queued"],
+            successes=batch["successes"],
+            converted_count=len(converted),
+        )
+        if action in ("original_only", "original_and_converted"):
+            await self._forward_message_to_sync_targets(batch["message"], target_ids)
+        if action in ("converted_only", "original_and_converted"):
+            for converted_message in converted:
+                await self._forward_message_to_sync_targets(converted_message, target_ids)
 
     async def _watch_stop_request(self) -> None:
         while not self.is_closed():
@@ -2716,8 +3148,13 @@ class XVideoBot(discord.Client):
                     else:
                         base_names.append(f"{platform_prefix}_{media_type}_{job.status_id}{suffix}")
 
-                await self._upload_with_retry(job, upload_paths, base_names, post_metadata, media_type)
+                sent_messages = await self._upload_with_retry(job, upload_paths, base_names, post_metadata, media_type)
                 final_success = True
+                # Keep the converted posts so a held sync can forward
+                # them once every link in the source message finished.
+                batch = self._source_batches.get(job.message.id)
+                if batch is not None and batch.get("sync_target_channel_ids"):
+                    batch.setdefault("converted_messages", []).extend(sent_messages)
                 self.dedup_store.set_status(job.status_id, "success")
                 total_size = sum(file_size_bytes(path) for path in upload_paths)
                 self.logger.info(
@@ -2730,8 +3167,10 @@ class XVideoBot(discord.Client):
             raise
         except Exception as exc:
             self.dedup_store.set_status(job.status_id, "failed", f"{type(exc).__name__}: {exc}")
-            message_text = str(exc).replace("\n", " ")[:900]
-            self.logger.error("メディア処理失敗 (投稿ID=%s): %s", job.status_id, message_text)
+            # Channel-facing text is sanitized (no local paths/tokens);
+            # the full exception with traceback goes to the local log only.
+            message_text = safe_exception_summary(exc, 900)
+            self.logger.exception("メディア処理失敗 (投稿ID=%s)", job.status_id)
             await self._edit_status(status_message, f"❌ 処理に失敗しました: {message_text}\n詳細はPCの logs/bot.log を確認してください。")
             if status_message is None:
                 await self._reply_safely(job.message, f"❌ メディアの処理に失敗しました: {message_text}")
@@ -2767,7 +3206,8 @@ class XVideoBot(discord.Client):
     async def _upload_with_retry(
         self, job: Job, paths: list[Path], filenames: list[str],
         metadata: dict[str, Any] | None = None, media_type: str = "",
-    ) -> None:
+    ) -> list[discord.Message]:
+        """Upload converted media; return the sent messages in order."""
         if not paths or len(paths) != len(filenames):
             raise RuntimeError("アップロード対象ファイルの指定が不正です。")
         last_error: Exception | None = None
@@ -2814,6 +3254,7 @@ class XVideoBot(discord.Client):
         else:
             split_label = f"📎 添付ファイル{len(paths)}件"
             continuation_label = "📎 続き"
+        sent_messages: list[discord.Message] = []
         for batch_index, (batch_paths, batch_filenames) in enumerate(batches):
             if batch_index == 0:
                 batch_content = content
@@ -2829,12 +3270,14 @@ class XVideoBot(discord.Client):
                     try:
                         for path, filename in zip(batch_paths, batch_filenames):
                             files.append(discord.File(str(path), filename=filename))
-                        await job.message.channel.send(
+                        sent = await job.message.channel.send(
                             content=batch_content,
                             files=files,
                             allowed_mentions=discord.AllowedMentions.none(),
                             suppress_embeds=suppress_embeds,
                         )
+                        if sent is not None:
+                            sent_messages.append(sent)
                     finally:
                         for file_obj in files:
                             try:
@@ -2856,7 +3299,14 @@ class XVideoBot(discord.Client):
             if last_error is not None:
                 break
         if last_error is None:
-            return
+            return sent_messages
+        # A later batch failed after earlier ones were posted. Remember
+        # the partial converted posts so held sync can still forward
+        # them alongside the surviving original link.
+        if sent_messages:
+            batch = self._source_batches.get(job.message.id)
+            if batch is not None and batch.get("sync_target_channel_ids"):
+                batch.setdefault("converted_messages", []).extend(sent_messages)
         if last_error is not None:
             if isinstance(last_error, discord.Forbidden):
                 raise RuntimeError("Discordへの送信権限がありません。チャンネルの送信・ファイル添付権限を確認してください。") from last_error
@@ -2914,7 +3364,7 @@ def main() -> int:
     if "--check" in sys.argv:
         ffmpeg, ffprobe = resolve_ffmpeg_tools(config, logger)
         token_value = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-        token_present = bool(token_value and token_value != "PASTE_YOUR_DISCORD_BOT_TOKEN_HERE")
+        token_present = not is_placeholder_token(token_value)
         logger.info("設定ファイル: OK")
         logger.info("監視チャンネルID: %s", config["monitored_channel_ids"])
         logger.info("Discord Bot token: %s", "設定済み" if token_present else "未設定 (.env を編集してください)")
@@ -2922,7 +3372,7 @@ def main() -> int:
         return 0 if token_present else 1
 
     token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-    if not token or token == "PASTE_YOUR_DISCORD_BOT_TOKEN_HERE":
+    if is_placeholder_token(token):
         logger.error("Discord Botトークンが未設定です。.env の DISCORD_BOT_TOKEN を設定してください。")
         return 2
 

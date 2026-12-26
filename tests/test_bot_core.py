@@ -7,9 +7,15 @@ from bot_core import (
     DedupStore, classify_media_paths, extract_x_urls, file_size_bytes,
     extract_media_urls, format_post_metadata, mb_to_bytes, normalize_cookie_browser,
     normalize_cookie_browsers, normalize_x_url, normalize_pixiv_url, normalize_media_url,
+    normalize_fantia_url, normalize_fanbox_url, is_fantia_url, is_fanbox_url,
     normalize_display_settings, resolve_display_settings, should_ignore_bot_message,
     message_text_for_url_detection, looks_like_auth_error,
-    browser_cookie_lock_guidance,
+    browser_cookie_lock_guidance, chunk_attachments, natural_sort_key,
+    sidecar_is_cover_image, normalize_sync_mappings, build_sync_channel_pairs,
+    sync_target_channel_ids, is_sync_target_channel, decide_sync_action,
+    resolve_held_sync_action, can_read_source_channel,
+    partition_channel_pairs_by_readable, redact_sensitive_text,
+    is_placeholder_token,
 )
 
 
@@ -126,6 +132,72 @@ class PixivUrlTests(unittest.TestCase):
             [
                 ("https://x.com/a/status/12345", "12345"),
                 ("https://www.pixiv.net/artworks/12345678", "pixiv_artwork_12345678"),
+            ],
+        )
+
+
+class FantiaUrlTests(unittest.TestCase):
+    def test_post_url_and_query_string(self):
+        expected = ("https://fantia.jp/posts/1234567", "fantia_1234567")
+        self.assertEqual(normalize_fantia_url("https://fantia.jp/posts/1234567"), expected)
+        self.assertEqual(normalize_fantia_url("https://www.fantia.jp/posts/1234567?utm_source=discord"), expected)
+
+    def test_fanclub_post_url_canonicalizes_to_post_url(self):
+        self.assertEqual(
+            normalize_fantia_url("https://fantia.jp/fanclubs/54321/posts/1234567"),
+            ("https://fantia.jp/posts/1234567", "fantia_1234567"),
+        )
+
+    def test_fantia_urls_reject_deceptive_and_bulk_urls(self):
+        self.assertIsNone(normalize_fantia_url("https://fantia.jp.example.com/posts/123"))
+        self.assertIsNone(normalize_fantia_url("https://fantia.jp:443/posts/123"))
+        self.assertIsNone(normalize_fantia_url("http://fantia.jp/posts/123"))
+        self.assertIsNone(normalize_fantia_url("https://fantia.jp/fanclubs/54321"))
+        self.assertIsNone(normalize_fantia_url("https://fantia.jp/posts/not-a-number"))
+        self.assertIsNone(normalize_fantia_url("https://user:secret@fantia.jp/posts/123"))
+
+    def test_is_fantia_url(self):
+        self.assertTrue(is_fantia_url("https://fantia.jp/posts/1234567"))
+        self.assertFalse(is_fantia_url("https://fantia.jp.example.com/posts/1234567"))
+
+
+class FanboxUrlTests(unittest.TestCase):
+    def test_creator_subdomain_post_url(self):
+        self.assertEqual(
+            normalize_fanbox_url("https://example-creator.fanbox.cc/posts/1234567"),
+            ("https://www.fanbox.cc/@example-creator/posts/1234567", "fanbox_example-creator_1234567"),
+        )
+
+    def test_www_at_creator_post_url_and_query_string(self):
+        expected = ("https://www.fanbox.cc/@example/posts/1234567", "fanbox_example_1234567")
+        self.assertEqual(normalize_fanbox_url("https://www.fanbox.cc/@example/posts/1234567"), expected)
+        self.assertEqual(normalize_fanbox_url("https://fanbox.cc/@Example/posts/1234567?utm_source=discord"), expected)
+        self.assertEqual(normalize_fanbox_url("https://example.fanbox.cc/posts/1234567"), expected)
+
+    def test_fanbox_urls_reject_deceptive_and_bulk_urls(self):
+        self.assertIsNone(normalize_fanbox_url("https://example.fanbox.cc.example.com/posts/123"))
+        self.assertIsNone(normalize_fanbox_url("https://example.fanbox.cc:443/posts/123"))
+        self.assertIsNone(normalize_fanbox_url("http://example.fanbox.cc/posts/123"))
+        self.assertIsNone(normalize_fanbox_url("https://example.fanbox.cc/"))
+        self.assertIsNone(normalize_fanbox_url("https://www.fanbox.cc/@example"))
+        self.assertIsNone(normalize_fanbox_url("https://www.fanbox.cc/posts/1234567"))
+        self.assertIsNone(normalize_fanbox_url("https://api.fanbox.cc/posts/1234567"))
+        self.assertIsNone(normalize_fanbox_url("https://example.fanbox.cc/posts/not-a-number"))
+
+    def test_is_fanbox_url(self):
+        self.assertTrue(is_fanbox_url("https://www.fanbox.cc/@example/posts/1234567"))
+        self.assertTrue(is_fanbox_url("https://example.fanbox.cc/posts/1234567"))
+        self.assertFalse(is_fanbox_url("https://fanbox.cc.example.com/@example/posts/1234567"))
+
+    def test_extraction_mixes_fantia_and_fanbox_and_deduplicates(self):
+        self.assertEqual(
+            extract_media_urls(
+                "Fantia https://fantia.jp/posts/1111111 same https://fantia.jp/fanclubs/222/posts/1111111 "
+                "FANBOX https://example.fanbox.cc/posts/3333333 same https://www.fanbox.cc/@example/posts/3333333"
+            ),
+            [
+                ("https://fantia.jp/posts/1111111", "fantia_1111111"),
+                ("https://www.fanbox.cc/@example/posts/3333333", "fanbox_example_3333333"),
             ],
         )
 
@@ -436,6 +508,311 @@ class MediaTypeTests(unittest.TestCase):
     def test_rejects_unknown_file_types(self):
         with self.assertRaises(ValueError):
             classify_media_paths([Path("unknown.json")])
+
+
+class ChunkAttachmentsTests(unittest.TestCase):
+    def test_empty_and_small_sets_stay_in_one_message(self):
+        self.assertEqual(chunk_attachments([]), [])
+        self.assertEqual(chunk_attachments([1]), [[1]])
+        self.assertEqual(chunk_attachments(list(range(10))), [list(range(10))])
+
+    def test_eleven_files_split_into_ten_and_one(self):
+        self.assertEqual(
+            chunk_attachments(list(range(11))),
+            [list(range(10)), [10]],
+        )
+
+    def test_twenty_five_files_split_in_order(self):
+        chunks = chunk_attachments(list(range(25)))
+        self.assertEqual([len(chunk) for chunk in chunks], [10, 10, 5])
+        self.assertEqual([item for chunk in chunks for item in chunk], list(range(25)))
+
+    def test_natural_sort_orders_unpadded_page_numbers(self):
+        names = [f"12345_{num}.jpg" for num in (1, 10, 11, 2, 20, 3)]
+        self.assertEqual(
+            sorted(names, key=natural_sort_key),
+            [f"12345_{num}.jpg" for num in (1, 2, 3, 10, 11, 20)],
+        )
+
+    def test_sidecar_cover_detection(self):
+        self.assertTrue(sidecar_is_cover_image({"isCoverImage": True}))
+        self.assertTrue(sidecar_is_cover_image({"content_category": "thumb"}))
+        self.assertFalse(sidecar_is_cover_image({"isCoverImage": False}))
+        self.assertFalse(sidecar_is_cover_image({"content_category": "photo"}))
+        self.assertFalse(sidecar_is_cover_image(None))
+        self.assertFalse(sidecar_is_cover_image("thumb"))
+
+    def test_custom_size_and_invalid_size(self):
+        self.assertEqual(chunk_attachments([1, 2, 3], size=2), [[1, 2], [3]])
+        with self.assertRaises(ValueError):
+            chunk_attachments([1], size=0)
+
+
+class SyncMappingTests(unittest.TestCase):
+    CANONICAL = [{
+        "source_guild_id": 111,
+        "target_guild_id": 222,
+        "channels": {"1001": 2001, "1002": 2002},
+    }]
+
+    def test_canonical_form_round_trips(self):
+        self.assertEqual(normalize_sync_mappings(self.CANONICAL), self.CANONICAL)
+
+    def test_legacy_key_names_and_pair_lists(self):
+        legacy = [{
+            "source_server_id": "111",
+            "target_server_id": 222,
+            "channel_pairs": [[1001, 2001], {"source_channel_id": 1002, "target_channel_id": 2002}],
+        }]
+        self.assertEqual(normalize_sync_mappings(legacy), self.CANONICAL)
+
+    def test_dict_keyed_by_source_guild(self):
+        legacy = {"111": {"target_guild_id": 222, "channels": {"1001": 2001}}}
+        self.assertEqual(normalize_sync_mappings(legacy), [{
+            "source_guild_id": 111, "target_guild_id": 222, "channels": {"1001": 2001},
+        }])
+
+    def test_unknown_and_invalid_values_are_dropped_not_raised(self):
+        for value in (None, "sync", 42, [None, {"foo": 1}], {"x": "y"}):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_sync_mappings(value), [])
+        self.assertEqual(normalize_sync_mappings([{
+            "source_guild_id": 111, "target_guild_id": 111,
+            "channels": {"1001": 2001},
+        }]), [])  # same guild
+        self.assertEqual(normalize_sync_mappings([{
+            "source_guild_id": 111, "target_guild_id": 222,
+            "channels": {"1001": 1001, "bad": 2002, "1003": -1},
+        }]), [])  # no valid channel pair left
+
+    def test_duplicate_guild_pairs_merge(self):
+        merged = normalize_sync_mappings([
+            {"source_guild_id": 111, "target_guild_id": 222, "channels": {"1001": 2001}},
+            {"source_guild_id": 111, "target_guild_id": 222, "channels": {"1002": 2002}},
+        ])
+        self.assertEqual(merged, self.CANONICAL)
+
+    def test_build_pairs_by_category_and_name(self):
+        source = [
+            {"id": 1001, "name": "general", "category": "chat", "position": 0, "category_position": 0},
+            {"id": 1002, "name": "media", "category": "chat", "position": 1, "category_position": 0},
+            {"id": 1003, "name": "media", "category": "archive", "position": 0, "category_position": 1},
+        ]
+        target = [
+            {"id": 2002, "name": "Media", "category": "Chat", "position": 1, "category_position": 0},
+            {"id": 2001, "name": "general", "category": "chat", "position": 0, "category_position": 0},
+            {"id": 2003, "name": "extra", "category": "", "position": 2, "category_position": -1},
+        ]
+        channels, unmatched = build_sync_channel_pairs(source, target)
+        self.assertEqual(channels, {"1001": 2001, "1002": 2002})
+        self.assertEqual(unmatched, ["extra"])
+
+    def test_build_pairs_duplicate_names_pair_in_position_order(self):
+        source = [
+            {"id": 1002, "name": "log", "category": "", "position": 1, "category_position": -1},
+            {"id": 1001, "name": "log", "category": "", "position": 0, "category_position": -1},
+        ]
+        target = [
+            {"id": 2001, "name": "log", "category": "", "position": 0, "category_position": -1},
+            {"id": 2002, "name": "log", "category": "", "position": 1, "category_position": -1},
+        ]
+        channels, unmatched = build_sync_channel_pairs(source, target)
+        self.assertEqual(channels, {"1001": 2001, "1002": 2002})
+        self.assertEqual(unmatched, [])
+
+    def test_target_lookup_and_loop_prevention(self):
+        mappings = normalize_sync_mappings(self.CANONICAL)
+        self.assertEqual(sync_target_channel_ids(mappings, 111, 1001), [2001])
+        self.assertEqual(sync_target_channel_ids(mappings, 111, 9999), [])
+        self.assertEqual(sync_target_channel_ids(mappings, 222, 2001), [])
+        self.assertEqual(sync_target_channel_ids(mappings, None, 1001), [])
+        self.assertTrue(is_sync_target_channel(mappings, 222, 2001))
+        self.assertFalse(is_sync_target_channel(mappings, 111, 1001))
+        self.assertFalse(is_sync_target_channel(mappings, 222, 9999))
+
+
+class SyncDecisionTests(unittest.TestCase):
+    def decide(self, **overrides):
+        kwargs = {
+            "has_sync_targets": True,
+            "in_sync_target_channel": False,
+            "is_own_message": False,
+            "is_system_message": False,
+            "conversion_will_run": False,
+        }
+        kwargs.update(overrides)
+        return decide_sync_action(**kwargs)
+
+    def test_plain_message_forwards(self):
+        self.assertEqual(self.decide(), "forward")
+
+    def test_no_mapping_or_target_channel_ignores(self):
+        self.assertEqual(self.decide(has_sync_targets=False), "ignore")
+        self.assertEqual(self.decide(in_sync_target_channel=True), "ignore")
+
+    def test_own_and_system_messages_never_sync(self):
+        self.assertEqual(self.decide(is_own_message=True), "ignore")
+        self.assertEqual(self.decide(is_own_message=True, conversion_will_run=True), "ignore")
+        self.assertEqual(self.decide(is_system_message=True), "ignore")
+
+    def test_monitored_link_message_is_held_for_conversion(self):
+        self.assertEqual(self.decide(conversion_will_run=True), "hold")
+
+    def test_resolve_held_all_success_syncs_converted_only(self):
+        self.assertEqual(
+            resolve_held_sync_action(expected=2, queued=2, successes=2, converted_count=3),
+            "converted_only",
+        )
+
+    def test_resolve_held_failure_keeps_original_link(self):
+        self.assertEqual(
+            resolve_held_sync_action(expected=2, queued=2, successes=1, converted_count=1),
+            "original_and_converted",
+        )
+        self.assertEqual(
+            resolve_held_sync_action(expected=1, queued=1, successes=0, converted_count=0),
+            "original_only",
+        )
+        self.assertEqual(
+            resolve_held_sync_action(expected=1, queued=0, successes=0, converted_count=0),
+            "original_only",
+        )
+
+    def test_resolve_held_success_without_captured_post_falls_back(self):
+        self.assertEqual(
+            resolve_held_sync_action(expected=1, queued=1, successes=1, converted_count=0),
+            "original_only",
+        )
+
+
+class SourceChannelPermissionTests(unittest.TestCase):
+    def test_member_with_view_and_history_can_read(self):
+        self.assertTrue(can_read_source_channel(
+            is_member=True, view_channel=True, read_message_history=True))
+
+    def test_non_member_never_can_read(self):
+        self.assertFalse(can_read_source_channel(
+            is_member=False, view_channel=True, read_message_history=True))
+        self.assertFalse(can_read_source_channel(
+            is_member=False, view_channel=True, read_message_history=True,
+            is_guild_owner=True, is_administrator=True))
+
+    def test_member_missing_either_permission_cannot_read(self):
+        self.assertFalse(can_read_source_channel(
+            is_member=True, view_channel=False, read_message_history=True))
+        self.assertFalse(can_read_source_channel(
+            is_member=True, view_channel=True, read_message_history=False))
+        self.assertFalse(can_read_source_channel(
+            is_member=True, view_channel=False, read_message_history=False))
+
+    def test_owner_and_administrator_bypass_channel_overwrites(self):
+        self.assertTrue(can_read_source_channel(
+            is_member=True, view_channel=False, read_message_history=False,
+            is_guild_owner=True))
+        self.assertTrue(can_read_source_channel(
+            is_member=True, view_channel=False, read_message_history=False,
+            is_administrator=True))
+
+    def test_partition_keeps_only_readable_pairs_and_counts_excluded(self):
+        kept, excluded = partition_channel_pairs_by_readable(
+            {"111": 1001, "222": 1002, "333": 1003}, {111, "333"})
+        self.assertEqual(kept, {"111": 1001, "333": 1003})
+        self.assertEqual(excluded, 1)
+
+    def test_partition_with_no_readable_or_invalid_input(self):
+        kept, excluded = partition_channel_pairs_by_readable(
+            {"111": 1001, "bad": 1002}, None)
+        self.assertEqual(kept, {})
+        self.assertEqual(excluded, 2)
+        self.assertEqual(partition_channel_pairs_by_readable({}, {111}), ({}, 0))
+
+
+class RedactSensitiveTextTests(unittest.TestCase):
+    def test_windows_path_with_username_is_masked(self):
+        message = redact_sensitive_text(
+            r"[WinError 2] No such file: 'C:\Users\alice\bot\temp\x.mp4'")
+        self.assertNotIn("alice", message)
+        self.assertNotIn("C:", message)
+        self.assertIn("[path]", message)
+
+    def test_unquoted_and_forward_slash_windows_paths_are_masked(self):
+        for text in (r"failed C:\Users\bob\bot\x.txt",
+                     "failed C:/Users/bob/bot/x.txt",
+                     r"failed \\server\share\secret\x.txt"):
+            with self.subTest(text=text):
+                message = redact_sensitive_text(text)
+                self.assertNotIn("bob", message)
+                self.assertNotIn("secret", message)
+                self.assertIn("[path]", message)
+
+    def test_unix_home_paths_are_masked(self):
+        for text in ("/home/carol/bot/.env", "/Users/dave/bot/x.py",
+                     "~/bot/.env"):
+            with self.subTest(text=text):
+                message = redact_sensitive_text(f"cannot open {text}")
+                self.assertNotIn("carol", message)
+                self.assertNotIn("dave", message)
+                self.assertIn("[path]", message)
+
+    def test_token_like_values_are_masked(self):
+        message = redact_sensitive_text(
+            "Bearer abc.def-123 cookie=xyz password=hunter2 "
+            "refresh_token=zzz DISCORD_BOT_TOKEN=aaa")
+        for secret in ("abc.def-123", "xyz", "hunter2", "zzz", "aaa"):
+            self.assertNotIn(secret, message)
+        self.assertIn("[REDACTED]", message)
+
+    def test_unquoted_windows_path_with_space_in_username_is_masked(self):
+        message = redact_sensitive_text(
+            r"Permission denied: C:\Users\John Smith\bot\temp\x.mp4")
+        self.assertEqual(message, "Permission denied: [path]")
+        self.assertNotIn("John", message)
+        self.assertNotIn("Smith", message)
+        message = redact_sensitive_text(
+            "failed C:/Users/John Smith/bot/x.txt end")
+        self.assertEqual(message, "failed [path] end")
+
+    def test_unc_path_with_spaces_is_masked(self):
+        message = redact_sensitive_text(r"failed \\server\share\a b\c.mp4")
+        self.assertEqual(message, "failed [path]")
+        # Normal prose after the path is not swallowed.
+        message = redact_sensitive_text(
+            r"failed \\server\share\a b\c.mp4 retry later")
+        self.assertEqual(message, "failed [path] retry later")
+        message = redact_sensitive_text(
+            r"\\server\share\my folder\sub dir\file name.mp4 end")
+        self.assertEqual(message, "[path] end")
+
+    def test_colon_form_secrets_are_masked(self):
+        message = redact_sensitive_text(
+            "TOKEN: abc123 token: xyz password: hunter2 "
+            "Authorization: Basic dXNlcjpwYXNz secret: mysecretvalue, next=keep")
+        for secret in ("abc123", "xyz", "hunter2", "dXNlcjpwYXNz",
+                       "mysecretvalue"):
+            self.assertNotIn(secret, message)
+        self.assertIn("[REDACTED]", message)
+        self.assertIn("next=keep", message)
+
+    def test_plain_prose_with_colons_is_kept(self):
+        text = "error: token expired, please retry"
+        self.assertEqual(redact_sensitive_text(text), text)
+
+    def test_urls_and_plain_text_are_kept(self):
+        text = "取得失敗 https://x.com/example/status/123456 (404)"
+        self.assertEqual(redact_sensitive_text(text), text)
+        self.assertEqual(redact_sensitive_text(""), "")
+        self.assertEqual(redact_sensitive_text(None), "")
+
+
+class PlaceholderTokenTests(unittest.TestCase):
+    def test_placeholders_and_empty_are_unset(self):
+        for value in ("PASTE_YOUR_DISCORD_BOT_TOKEN_HERE",
+                      "your-discord-bot-token-here", "", None, "   "):
+            with self.subTest(value=value):
+                self.assertTrue(is_placeholder_token(value))
+
+    def test_real_looking_token_is_set(self):
+        self.assertFalse(is_placeholder_token("some-real-token-value"))
 
 
 if __name__ == "__main__":

@@ -841,3 +841,207 @@ class DanbooruUrlTests(unittest.TestCase):
         found = bot_core.extract_media_urls("見て https://danbooru.donmai.us/posts/123 。")
         self.assertEqual(found, [("https://danbooru.donmai.us/posts/123", "danbooru_123")])
         self.assertTrue(bot_core.is_danbooru_url(found[0][0]))
+
+
+class ChunkAttachmentsBySizeTests(unittest.TestCase):
+    def test_empty_and_count_only(self):
+        chunk = bot_core.chunk_attachments_by_size
+        self.assertEqual(chunk([]), [])
+        self.assertEqual(chunk([0] * 12), [list(range(10)), [10, 11]])
+        self.assertEqual(chunk([1, 2, 3], max_count=2), [[0, 1], [2]])
+
+    def test_total_size_boundary(self):
+        chunk = bot_core.chunk_attachments_by_size
+        # Exact fit stays together; the next byte starts a new batch.
+        self.assertEqual(chunk([5, 5, 1], max_total_bytes=10), [[0, 1], [2]])
+        self.assertEqual(chunk([6, 6, 6], max_total_bytes=10),
+                         [[0], [1], [2]])
+        # Count and size limits both apply, whichever hits first.
+        self.assertEqual(
+            chunk([1] * 12, max_count=10, max_total_bytes=3),
+            [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]],
+        )
+
+    def test_oversized_single_file_gets_own_batch(self):
+        chunk = bot_core.chunk_attachments_by_size
+        self.assertEqual(chunk([20, 1, 1], max_total_bytes=10),
+                         [[0], [1, 2]])
+        self.assertEqual(chunk([1, 20, 1], max_total_bytes=10),
+                         [[0], [1], [2]])
+
+    def test_negative_sizes_clamped_and_invalid_limits(self):
+        chunk = bot_core.chunk_attachments_by_size
+        self.assertEqual(chunk([-5, 10], max_total_bytes=10), [[0, 1]])
+        with self.assertRaises(ValueError):
+            chunk([1], max_count=0)
+        with self.assertRaises(ValueError):
+            chunk([1], max_total_bytes=0)
+
+
+class UploadProgressTests(unittest.TestCase):
+    def test_fingerprint_stable_and_sensitive_to_plan_and_context(self):
+        fp = bot_core.upload_fingerprint
+        base = fp(["a.png", "b.png"], [10, 20], [2], context="111")
+        self.assertEqual(base, fp(["a.png", "b.png"], [10, 20], [2],
+                                  context="111"))
+        self.assertNotEqual(base, fp(["a.png", "c.png"], [10, 20], [2],
+                                     context="111"))
+        self.assertNotEqual(base, fp(["a.png", "b.png"], [10, 21], [2],
+                                     context="111"))
+        self.assertNotEqual(base, fp(["a.png", "b.png"], [10, 20], [1, 1],
+                                     context="111"))
+        # Same plan posted to another channel must not resume-skip.
+        self.assertNotEqual(base, fp(["a.png", "b.png"], [10, 20], [2],
+                                     context="222"))
+
+    def test_progress_survives_failure_reclaim_and_reopen(self):
+        fingerprint = bot_core.upload_fingerprint(
+            ["a.png"] * 12, [10] * 12, [10, 2], context="111")
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "state.sqlite3"
+            store = DedupStore(path)
+            self.assertTrue(store.claim("123", "1"))
+            self.assertEqual(store.get_upload_progress("123", fingerprint), 0)
+            store.set_upload_progress("123", fingerprint, 10)
+            store.set_status("123", "failed", "second batch failed")
+            # Retry after failure keeps progress for the same plan only.
+            self.assertTrue(store.claim("123", "2"))
+            self.assertEqual(store.get_upload_progress("123", fingerprint), 10)
+            self.assertEqual(store.get_upload_progress("123", "other"), 0)
+            store.close()
+            # Reopen (queued job becomes failed) and reclaim: still kept.
+            store = DedupStore(path)
+            self.assertTrue(store.claim("123", "3"))
+            self.assertEqual(store.get_upload_progress("123", fingerprint), 10)
+            # Finishing clears it; a dedup-disabled repost starts fresh.
+            store.set_status("123", "success")
+            self.assertTrue(store.claim("123", "4", deduplicate_success=False))
+            self.assertEqual(store.get_upload_progress("123", fingerprint), 0)
+            store.set_upload_progress("123", fingerprint, 10)
+            store.clear_upload_progress("123")
+            self.assertEqual(store.get_upload_progress("123", fingerprint), 0)
+            store.close()
+
+    def test_progress_migrates_existing_database_without_column(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "state.sqlite3"
+            connection = sqlite3.connect(path)
+            connection.execute(
+                "CREATE TABLE jobs (status_id TEXT PRIMARY KEY,"
+                " source_message_id TEXT NOT NULL, status TEXT NOT NULL,"
+                " updated_at REAL NOT NULL, detail TEXT)")
+            connection.execute(
+                "INSERT INTO jobs VALUES ('9', '1', 'failed', 0, NULL)")
+            connection.commit()
+            connection.close()
+            store = DedupStore(path)
+            self.assertTrue(store.claim("9", "2"))
+            store.set_upload_progress("9", "fp", 3)
+            self.assertEqual(store.get_upload_progress("9", "fp"), 3)
+            store.close()
+
+    def test_corrupt_progress_reads_as_zero(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = DedupStore(Path(root) / "state.sqlite3")
+            self.assertTrue(store.claim("5", "1"))
+            for raw in ("not json", '{"fingerprint": "fp", "sent_files": -2}',
+                        '{"fingerprint": "fp", "sent_files": "x"}', "[1]"):
+                store.connection.execute(
+                    "UPDATE jobs SET upload_progress=? WHERE status_id='5'",
+                    (raw,))
+                store.connection.commit()
+                self.assertEqual(store.get_upload_progress("5", "fp"), 0)
+            store.close()
+
+    def test_failure_detail_is_redacted_before_storage(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = DedupStore(Path(root) / "state.sqlite3")
+            self.assertTrue(store.claim("7", "1"))
+            store.set_status(
+                "7", "failed",
+                "POST https://discord.com/api/webhooks/123/MARKERWEBHOOK"
+                " Cookie: session=MARKERSESSION; ct0=MARKERCT0")
+            detail = store.connection.execute(
+                "SELECT detail FROM jobs WHERE status_id='7'").fetchone()[0]
+            self.assertNotIn("MARKERWEBHOOK", detail)
+            self.assertNotIn("MARKERSESSION", detail)
+            self.assertNotIn("MARKERCT0", detail)
+            store.close()
+
+
+class RedactNewCasesTests(unittest.TestCase):
+    def test_cookie_header_masks_every_pair(self):
+        message = redact_sensitive_text(
+            "Cookie: session=MARKERONE; ct0=MARKERTWO; theme=dark\n"
+            "Accept: text/html")
+        self.assertNotIn("MARKERONE", message)
+        self.assertNotIn("MARKERTWO", message)
+        self.assertNotIn("dark", message)
+        self.assertIn("Accept: text/html", message)
+
+    def test_set_cookie_and_dict_form(self):
+        message = redact_sensitive_text(
+            "Set-Cookie: id=MARKERID; Path=/; HttpOnly")
+        self.assertNotIn("MARKERID", message)
+        message = redact_sensitive_text(
+            "{'Cookie': 'a=MARKERA; b=MARKERB', 'Accept': 'text/html'}")
+        self.assertNotIn("MARKERA", message)
+        self.assertNotIn("MARKERB", message)
+        self.assertIn("text/html", message)
+
+    def test_signed_url_query_parameters(self):
+        message = redact_sensitive_text(
+            "https://cdn.example.com/x.mp4?sig=MARKERSIG&expires=123"
+            "&X-Amz-Signature=MARKERAMZ&X-Amz-Credential=MARKERCRED"
+            "&hm=MARKERHM&keep=1")
+        for marker in ("MARKERSIG", "MARKERAMZ", "MARKERCRED", "MARKERHM"):
+            self.assertNotIn(marker, message)
+        self.assertIn("expires=123", message)
+        self.assertIn("keep=1", message)
+
+    def test_url_userinfo_masked_but_path_at_kept(self):
+        message = redact_sensitive_text(
+            "https://alice:MARKERPASS@example.com/path"
+            " and https://example.com/@alice")
+        self.assertNotIn("MARKERPASS", message)
+        self.assertNotIn("alice:", message)
+        self.assertIn("https://example.com/@alice", message)
+
+    def test_webhook_token_masked(self):
+        for url in (
+            "https://discord.com/api/webhooks/123456/MARKERTOKEN?wait=true",
+            "https://canary.discord.com/api/webhooks/123456/MARKERTOKEN",
+            "https://discordapp.com/api/webhooks/123456/MARKERTOKEN",
+        ):
+            with self.subTest(url=url):
+                message = redact_sensitive_text(f"POST {url} failed")
+                self.assertNotIn("MARKERTOKEN", message)
+                self.assertIn("[REDACTED]", message)
+
+
+class UrlExtractionCapTests(unittest.TestCase):
+    def test_default_cap_and_order(self):
+        text = " ".join(
+            f"https://x.com/alice/status/{1000 + i}" for i in range(15))
+        found = extract_media_urls(text)
+        self.assertEqual(len(found), bot_core.MAX_URLS_PER_MESSAGE)
+        self.assertEqual(found[0][1], "1000")
+        self.assertEqual(found[-1][1], "1009")
+        self.assertEqual(len(extract_x_urls(text)),
+                         bot_core.MAX_URLS_PER_MESSAGE)
+
+    def test_custom_limit_counts_unique_valid_only(self):
+        text = (
+            "https://x.com/alice/status/111 https://twitter.com/bob/status/111"
+            " https://example.com/nope https://x.com/alice/status/222"
+            " https://x.com/alice/status/333 https://x.com/alice/status/444"
+        )
+        self.assertEqual(
+            [key for _, key in extract_media_urls(text, limit=3)],
+            ["111", "222", "333"],
+        )
+        with self.assertRaises(ValueError):
+            extract_media_urls(text, limit=0)
+        with self.assertRaises(ValueError):
+            extract_x_urls(text, limit=0)

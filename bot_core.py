@@ -1,6 +1,7 @@
 """Pure-Python helpers for the Discord X video bot (no Discord dependency)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -766,8 +767,18 @@ def is_danbooru_url(url: str) -> bool:
         return False
 
 
-def extract_media_urls(text: str) -> list[tuple[str, str]]:
-    """Extract unique supported X, Pixiv, Misskey.io, Bluesky, Instagram, Fantia, FANBOX, and Danbooru links in message order."""
+MAX_URLS_PER_MESSAGE = 10
+MAX_MEDIA_FILES = 500
+
+
+def extract_media_urls(text: str, limit: int = MAX_URLS_PER_MESSAGE) -> list[tuple[str, str]]:
+    """Extract unique supported X, Pixiv, Misskey.io, Bluesky, Instagram, Fantia, FANBOX, and Danbooru links in message order.
+
+    At most ``limit`` links are returned: one message (or webhook embed)
+    must not be able to fill the whole job queue / dedup DB by itself.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be positive")
     found: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
     for match in _URL_CANDIDATE_RE.finditer(text or ""):
@@ -778,6 +789,8 @@ def extract_media_urls(text: str) -> list[tuple[str, str]]:
         if dedup_key not in seen_keys:
             seen_keys.add(dedup_key)
             found.append((url, dedup_key))
+            if len(found) >= limit:
+                break
     return found
 
 
@@ -852,7 +865,14 @@ def natural_sort_key(name: str) -> tuple:
     11 or more images.
     """
     parts = re.split(r"(\d+)", str(name).casefold())
-    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in parts)
+    # Compare digit runs by (length, digits) instead of int(): a crafted
+    # filename with thousands of digits must not trip Python's int-string
+    # conversion limit (or waste time on a huge integer).
+    return tuple(
+        (0, len(part.lstrip("0")) or 1, part.lstrip("0") or "0")
+        if part.isdigit() else (1, 0, part)
+        for part in parts
+    )
 
 
 def sidecar_is_cover_image(data: object) -> bool:
@@ -878,8 +898,93 @@ def chunk_attachments(items: list, size: int = DISCORD_MAX_ATTACHMENTS_PER_MESSA
     return [items[start:start + size] for start in range(0, len(items), size)]
 
 
-def extract_x_urls(text: str) -> list[tuple[str, str]]:
+def chunk_attachments_by_size(
+    sizes: list[int],
+    *,
+    max_count: int = DISCORD_MAX_ATTACHMENTS_PER_MESSAGE,
+    max_total_bytes: int | None = None,
+) -> list[list[int]]:
+    """Group attachment indexes by count *and* cumulative size.
+
+    Splitting by count alone can put e.g. ten near-limit files in one
+    Discord request. Each returned batch holds at most ``max_count``
+    indexes whose sizes sum to at most ``max_total_bytes`` (when given);
+    a single file larger than the total cap still gets its own batch so
+    callers that already validated/compressed it are not stuck.
+    """
+    if max_count <= 0:
+        raise ValueError("max_count must be positive")
+    if max_total_bytes is not None and max_total_bytes <= 0:
+        raise ValueError("max_total_bytes must be positive")
+    batches: list[list[int]] = []
+    current: list[int] = []
+    current_total = 0
+    for index, raw_size in enumerate(sizes):
+        size = max(0, int(raw_size))
+        if current and (
+            len(current) >= max_count
+            or (max_total_bytes is not None and current_total + size > max_total_bytes)
+        ):
+            batches.append(current)
+            current = []
+            current_total = 0
+        current.append(index)
+        current_total += size
+    if current:
+        batches.append(current)
+    return batches
+
+
+def sum_file_sizes(paths: list[str | Path]) -> int:
+    """Total size of existing files; missing files count as 0."""
+    total = 0
+    for path in paths:
+        try:
+            total += Path(path).stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def load_json_file_capped(path: str | Path, max_bytes: int = 5 * 1024 * 1024) -> object:
+    """Load a JSON file, refusing oversized (extractor-written) sidecars.
+
+    Raises ValueError for oversized/invalid content and OSError for
+    unreadable files, matching the callers' existing except clauses.
+    """
+    target = Path(path)
+    if target.stat().st_size > max_bytes:
+        raise ValueError(f"JSON file too large: {target.name}")
+    with target.open("rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"JSON file too large: {target.name}")
+    return json.loads(raw.decode("utf-8"))
+
+
+def upload_fingerprint(
+    filenames: list[str], sizes: list[int], batch_lengths: list[int],
+    context: str = "",
+) -> str:
+    """Stable fingerprint of one multi-batch upload plan.
+
+    Persisted alongside the sent-file count so a retried job only skips
+    batches when the file set and batch boundaries are unchanged.
+    ``context`` (the target channel id) keeps a repost into a different
+    channel from skipping batches that were only posted elsewhere.
+    """
+    payload = json.dumps(
+        [str(context), list(filenames), [int(size) for size in sizes],
+         list(batch_lengths)],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def extract_x_urls(text: str, limit: int = MAX_URLS_PER_MESSAGE) -> list[tuple[str, str]]:
     """Extract unique valid X status URLs from a Discord message, preserving order."""
+    if limit <= 0:
+        raise ValueError("limit must be positive")
     found: list[tuple[str, str]] = []
     seen_ids: set[str] = set()
     for match in _URL_CANDIDATE_RE.finditer(text or ""):
@@ -890,6 +995,8 @@ def extract_x_urls(text: str) -> list[tuple[str, str]]:
         if status_id not in seen_ids:
             seen_ids.add(status_id)
             found.append((url, status_id))
+            if len(found) >= limit:
+                break
     return found
 
 
@@ -926,6 +1033,17 @@ class DedupStore:
                 detail TEXT
             )"""
         )
+        # Multi-batch upload progress (sent-file count + plan fingerprint)
+        # lets a retried job resume after the batches already posted
+        # instead of duplicating them. Added by migration so existing
+        # state.sqlite3 files keep working.
+        columns = {
+            row[1] for row in self.connection.execute("PRAGMA table_info(jobs)")
+        }
+        if "upload_progress" not in columns:
+            self.connection.execute(
+                "ALTER TABLE jobs ADD COLUMN upload_progress TEXT"
+            )
         # Queued/processing records cannot be resumed after a hard process exit.
         self.connection.execute(
             "UPDATE jobs SET status='failed', detail='Previous process ended before completion', updated_at=? "
@@ -944,13 +1062,18 @@ class DedupStore:
             return False
         if row and row[0] == "success" and deduplicate_success:
             return False
+        # Re-claiming after success (dedup disabled) is a fresh, intended
+        # repost: forget upload progress. Re-claiming after failure keeps
+        # it so already-posted batches are not duplicated on retry.
+        clear_progress = bool(row and row[0] == "success")
         self.connection.execute(
             """INSERT INTO jobs(status_id, source_message_id, status, updated_at, detail)
                VALUES(?, ?, 'queued', ?, NULL)
                ON CONFLICT(status_id) DO UPDATE SET
                  source_message_id=excluded.source_message_id,
-                 status='queued', updated_at=excluded.updated_at, detail=NULL""",
-            (str(status_id), str(message_id), now),
+                 status='queued', updated_at=excluded.updated_at, detail=NULL,
+                 upload_progress=CASE WHEN ? THEN NULL ELSE upload_progress END""",
+            (str(status_id), str(message_id), now, 1 if clear_progress else 0),
         )
         self.connection.commit()
         return True
@@ -958,9 +1081,47 @@ class DedupStore:
     def set_status(self, status_id: str, status: str, detail: str | None = None) -> None:
         if status not in {"queued", "processing", "success", "failed"}:
             raise ValueError(f"Unsupported job status: {status}")
+        # Exception text can embed signed URLs / local paths; never store
+        # it raw in the DB (it may be shared when debugging).
+        safe_detail = redact_sensitive_text(detail or "")[:1000] or None
         self.connection.execute(
             "UPDATE jobs SET status=?, updated_at=?, detail=? WHERE status_id=?",
-            (status, time.time(), (detail or "")[:1000] or None, str(status_id)),
+            (status, time.time(), safe_detail, str(status_id)),
+        )
+        self.connection.commit()
+
+    def get_upload_progress(self, status_id: str, fingerprint: str) -> int:
+        """Files already posted for this exact upload plan (0 if none)."""
+        row = self.connection.execute(
+            "SELECT upload_progress FROM jobs WHERE status_id=?",
+            (str(status_id),),
+        ).fetchone()
+        if not row or not row[0]:
+            return 0
+        try:
+            data = json.loads(row[0])
+            if not isinstance(data, dict) or data.get("fingerprint") != fingerprint:
+                return 0
+            return max(0, int(data.get("sent_files", 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    def set_upload_progress(
+        self, status_id: str, fingerprint: str, sent_files: int
+    ) -> None:
+        payload = json.dumps(
+            {"fingerprint": fingerprint, "sent_files": max(0, int(sent_files))}
+        )
+        self.connection.execute(
+            "UPDATE jobs SET upload_progress=?, updated_at=? WHERE status_id=?",
+            (payload, time.time(), str(status_id)),
+        )
+        self.connection.commit()
+
+    def clear_upload_progress(self, status_id: str) -> None:
+        self.connection.execute(
+            "UPDATE jobs SET upload_progress=NULL WHERE status_id=?",
+            (str(status_id),),
         )
         self.connection.commit()
 
@@ -1448,7 +1609,25 @@ _AUTHORIZATION_RE = re.compile(
 _SECRET_VALUE_RE = re.compile(
     r"(?i)(\b(?:ct0|auth_token|oauth_token|access_token|refresh_token"
     r"|pixiv_refresh_token|discord_bot_token|client_secret|api_key|apikey"
-    r"|token|cookie|password|secret)\s*[:=]\s*)[^&\s,;]+"
+    r"|token|password|secret|signature|sig|auth|credential)\s*[:=]\s*)[^&\s,;]+"
+)
+# A Cookie/Set-Cookie header carries many pairs; masking only the first
+# pair (the generic secret pattern) leaves the rest of the session.
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(\b(?:set-cookie|cookie)['\"]?\s*[:=]\s*)"
+    r"(?:'[^'\r\n]*'|\"[^\"\r\n]*\"[^\r\n]*|[^\r\n]+)"
+)
+# Signed CDN/API URLs carry credentials in query parameters whose names
+# the generic pattern does not cover (sig, X-Amz-Signature, Discord's hm).
+_SIGNED_PARAM_RE = re.compile(
+    r"(?i)([?&](?:sig|signature|x-amz-[a-z0-9-]+|x-goog-[a-z0-9-]+|auth|key"
+    r"|hm|access_token|token|api_key|apikey|password|secret|credential|policy)=)"
+    r"[^&\s\"'<>]+"
+)
+_URL_USERINFO_RE = re.compile(r"(?i)(https?://)[^/\s@\"'<>]+@")
+# Discord webhook URLs embed the webhook token as a path segment.
+_WEBHOOK_URL_RE = re.compile(
+    r"(?i)(discord(?:app)?\.com/api/webhooks/\d+/)[A-Za-z0-9._-]+"
 )
 
 
@@ -1466,7 +1645,11 @@ def redact_sensitive_text(text: object) -> str:
     message = _AUTHORIZATION_RE.sub(
         lambda m: (m.group(1) or m.group(2)) + "[REDACTED]", message
     )
+    message = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", message)
     message = _SECRET_VALUE_RE.sub(r"\1[REDACTED]", message)
+    message = _SIGNED_PARAM_RE.sub(r"\1[REDACTED]", message)
+    message = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", message)
+    message = _WEBHOOK_URL_RE.sub(r"\1[REDACTED]", message)
     message = _WINDOWS_USER_SEGMENT_RE.sub(r"\1[user]", message)
     message = _QUOTED_WINDOWS_PATH_RE.sub("[path]", message)
     message = _UNC_SPACE_PATH_RE.sub("[path]", message)

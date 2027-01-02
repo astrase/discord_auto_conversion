@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -11,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,7 +41,8 @@ from bot_core import (
     message_text_for_url_detection, positive_int, looks_like_auth_error,
     browser_cookie_lock_guidance, find_default_cookie_file, normalize_channel_bool_overrides,
     resolve_channel_bool_setting, write_config_json, sanitize_webhook_username, split_message_content,
-    chunk_attachments, natural_sort_key, sidecar_is_cover_image,
+    chunk_attachments, chunk_attachments_by_size, natural_sort_key, sidecar_is_cover_image,
+    load_json_file_capped, sum_file_sizes, upload_fingerprint, MAX_MEDIA_FILES,
     normalize_sync_mappings, build_sync_channel_pairs, sync_target_channel_ids,
     is_sync_target_channel, decide_sync_action, resolve_held_sync_action,
     can_read_source_channel, partition_channel_pairs_by_readable,
@@ -260,13 +263,14 @@ class YtDlpLogger:
 
     def debug(self, message: str) -> None:
         # yt-dlp debug output can be verbose. Keep only useful messages at DEBUG.
-        self.logger.debug("yt-dlp: %s", message[:1500])
+        # Extractor messages can embed signed media URLs / local paths.
+        self.logger.debug("yt-dlp: %s", redact_sensitive_text(message)[:1500])
 
     def warning(self, message: str) -> None:
-        self.logger.warning("yt-dlp: %s", message[:1500])
+        self.logger.warning("yt-dlp: %s", redact_sensitive_text(message)[:1500])
 
     def error(self, message: str) -> None:
-        self.logger.error("yt-dlp: %s", message[:1500])
+        self.logger.error("yt-dlp: %s", redact_sensitive_text(message)[:1500])
 
 
 def configured_cookie_browsers(config: dict[str, Any]) -> list[str]:
@@ -314,6 +318,59 @@ def safe_exception_summary(exc: BaseException, limit: int = 600) -> str:
     message = re.sub(r"\s+", " ", message).strip()
     message = redact_sensitive_text(message)
     return (message or type(exc).__name__)[:limit]
+
+
+_SECRET_ENV_MARKERS = (
+    "TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY",
+    "AUTH", "CREDENTIAL", "PRIVATE_KEY",
+)
+
+
+def _subprocess_env(path_prefix: str | None = None) -> dict[str, str]:
+    """Environment for gallery-dl/ffmpeg children, without bot secrets.
+
+    Children handle untrusted media/URLs and never need the Discord or
+    Pixiv tokens; inheriting os.environ would hand those to every
+    extractor/converter process (and anything it spawns).
+    """
+    env = {
+        key: value for key, value in os.environ.items()
+        if not any(marker in key.upper() for marker in _SECRET_ENV_MARKERS)
+    }
+    if path_prefix:
+        env["PATH"] = path_prefix + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _remove_tree_quietly(path: Path) -> None:
+    """Delete a per-attempt download directory we created inside the job dir."""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _enforce_download_total(
+    paths: list[Path], config: dict[str, Any], platform: str
+) -> None:
+    """Bound one job's downloaded set by count and *total* size.
+
+    Downloader caps (--filesize-max / max_filesize) are per file, so a
+    post with many just-under-the-cap files could otherwise fill the
+    disk and then be uploaded as an unbounded number of messages.
+    """
+    if len(paths) > MAX_MEDIA_FILES:
+        raise RuntimeError(
+            f"{platform}の添付ファイルが多すぎます ({len(paths)}件、上限{MAX_MEDIA_FILES}件)。"
+        )
+    total = sum_file_sizes(paths)
+    cap = mb_to_bytes(config["max_download_size_mb"])
+    if total > cap:
+        raise RuntimeError(
+            f"{platform}の添付ファイル合計がBotの取得上限を超えています "
+            f"({total / 1048576:.1f} MiB / 上限 {config['max_download_size_mb']}MB)。"
+        )
 
 
 def is_disk_full_error(exc: BaseException) -> bool:
@@ -399,17 +456,17 @@ def _download_images_with_gallery_dl(
             sys.executable, "-m", "gallery_dl", "--config-ignore", "--quiet",
             "--no-mtime", "--no-part", "--windows-filenames",
             "--directory", str(image_dir),
-            "--filesize-max", f"{config['max_download_size_mb']}M",
+            "--filesize-max", f"{config['max_download_size_mb']}M", "--range", f"1-{MAX_MEDIA_FILES}",
         ]
         if source_kind == "file":
             command.extend(["--cookies", source_value])
         elif source_kind == "browser":
             command.extend(["--cookies-from-browser", source_value])
-        command.append(url)
+        command.extend(["--", url])
         try:
             result = subprocess.run(
                 command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=240, check=False,
+                timeout=240, check=False, env=_subprocess_env(),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except FileNotFoundError as exc:
@@ -425,9 +482,13 @@ def _download_images_with_gallery_dl(
         if result.returncode == 0 and downloaded:
             if source_kind != "anonymous":
                 logger.info("gallery-dlのCookie取得に成功しました (source=%s)。Cookie値は記録しません。", source_label)
+            _enforce_download_total(downloaded, config, "X/Instagram")
             return downloaded
+        # Failed attempts are never used; delete them so trying several
+        # cookie sources cannot multiply disk usage.
+        _remove_tree_quietly(image_dir)
         last_error = result.stderr or f"gallery-dl終了コード {result.returncode}"
-        logger.warning("gallery-dlで画像を取得できませんでした (source=%s, 終了コード=%s): %s", source_label, result.returncode, last_error[-800:])
+        logger.warning("gallery-dlで画像を取得できませんでした (source=%s, 終了コード=%s): %s", source_label, result.returncode, redact_sensitive_text(last_error)[-800:])
         if source_index + 1 >= len(sources):
             break
     diagnostic = safe_exception_summary(RuntimeError(last_error), 450)
@@ -442,9 +503,8 @@ def _read_pixiv_sidecar_metadata(output_dir: Path) -> dict[str, Any]:
     )
     for path in candidates:
         try:
-            with path.open("r", encoding="utf-8") as fp:
-                data = json.load(fp)
-        except (OSError, json.JSONDecodeError):
+            data = load_json_file_capped(path)
+        except (OSError, ValueError):
             continue
         if isinstance(data, list) and data and isinstance(data[0], dict):
             data = data[0]
@@ -514,12 +574,15 @@ def _download_pixiv_with_gallery_dl(
     else:
         # Avoid treating raw ZIP animation frames as Discord media attachments.
         pixiv_config["extractor"]["pixiv"]["ugoira"] = False
-    auth_config.write_text(json.dumps(pixiv_config, ensure_ascii=False), encoding="utf-8")
+    # Owner-only where the OS supports it: the file holds the refresh token.
+    auth_fd = os.open(auth_config, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(auth_fd, "w", encoding="utf-8") as auth_stream:
+        auth_stream.write(json.dumps(pixiv_config, ensure_ascii=False))
 
     command = [
         sys.executable, "-m", "gallery_dl", "--config-ignore", "--config-json", str(auth_config),
         "--quiet", "--no-mtime", "--no-part", "--windows-filenames",
-        "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M",
+        "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M", "--range", f"1-{MAX_MEDIA_FILES}",
         "--write-metadata",
     ]
     cookie_browsers = configured_cookie_browsers(config)
@@ -527,12 +590,11 @@ def _download_pixiv_with_gallery_dl(
         command.extend(["--cookies-from-browser", f"{cookie_browsers[0]}/pixiv.net"])
     if ffmpeg_path:
         command.extend(["--ugoira", "mp4"])
-    command.append(url)
+    command.extend(["--", url])
 
-    env = os.environ.copy()
-    if ffmpeg_path:
-        ffmpeg_dir = str(Path(ffmpeg_path).resolve().parent)
-        env["PATH"] = ffmpeg_dir + os.pathsep + env.get("PATH", "")
+    env = _subprocess_env(
+        str(Path(ffmpeg_path).resolve().parent) if ffmpeg_path else None
+    )
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -559,7 +621,7 @@ def _download_pixiv_with_gallery_dl(
     if result.returncode != 0:
         # Never log the command or OAuth token; explicitly redact the token from diagnostics.
         stderr_text = (result.stderr or "").replace(refresh_token, "[REDACTED]")
-        logger.warning("Pixiv gallery-dl取得失敗 (終了コード=%s): %s", result.returncode, stderr_text[-1200:])
+        logger.warning("Pixiv gallery-dl取得失敗 (終了コード=%s): %s", result.returncode, redact_sensitive_text(stderr_text)[-1200:])
         if not media_paths:
             diagnostic = safe_exception_summary(RuntimeError(stderr_text or "gallery-dlからファイルが返りませんでした"), 600)
             if not ffmpeg_path and "ugoira" in stderr_text.lower():
@@ -572,6 +634,7 @@ def _download_pixiv_with_gallery_dl(
         )
     metadata = _read_pixiv_sidecar_metadata(media_dir)
     selected, media_type = _choose_media_files(media_paths)
+    _enforce_download_total(selected, config, "Pixiv")
     return selected, metadata, media_type
 
 
@@ -584,9 +647,8 @@ def _read_bluesky_sidecar_metadata(output_dir: Path) -> dict[str, Any]:
     )
     for path in candidates:
         try:
-            with path.open("r", encoding="utf-8") as fp:
-                data = json.load(fp)
-        except (OSError, json.JSONDecodeError):
+            data = load_json_file_capped(path)
+        except (OSError, ValueError):
             continue
         if isinstance(data, list) and data and isinstance(data[0], dict):
             data = data[0]
@@ -631,13 +693,13 @@ def _download_bluesky_with_gallery_dl(
     command = [
         sys.executable, "-m", "gallery_dl", "--config-ignore",
         "--quiet", "--no-mtime", "--no-part", "--windows-filenames",
-        "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M",
-        "--write-metadata", url,
+        "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M", "--range", f"1-{MAX_MEDIA_FILES}",
+        "--write-metadata", "--", url,
     ]
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=240, check=False,
+            timeout=240, check=False, env=_subprocess_env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as exc:
@@ -653,7 +715,7 @@ def _download_bluesky_with_gallery_dl(
     ]
     if result.returncode != 0:
         stderr_text = result.stderr or ""
-        logger.warning("Bluesky gallery-dl取得失敗 (終了コード=%s): %s", result.returncode, stderr_text[-1200:])
+        logger.warning("Bluesky gallery-dl取得失敗 (終了コード=%s): %s", result.returncode, redact_sensitive_text(stderr_text)[-1200:])
         if not media_paths:
             diagnostic = safe_exception_summary(RuntimeError(stderr_text or "gallery-dlからファイルが返りませんでした"), 600)
             raise RuntimeError(f"Bluesky取得失敗 (gallery-dl終了コード {result.returncode}): {diagnostic}")
@@ -663,6 +725,7 @@ def _download_bluesky_with_gallery_dl(
         )
     metadata = _read_bluesky_sidecar_metadata(media_dir)
     selected, media_type = _choose_media_files(media_paths)
+    _enforce_download_total(selected, config, "Bluesky")
     return selected, metadata, media_type
 
 
@@ -670,9 +733,8 @@ def _read_danbooru_sidecar_metadata(output_dir: Path) -> dict[str, Any]:
     """Read gallery-dl sidecar metadata for a Danbooru post."""
     for path in sorted(output_dir.rglob("*.json"), key=lambda p: p.name.casefold()):
         try:
-            with path.open("r", encoding="utf-8") as fp:
-                data = json.load(fp)
-        except (OSError, json.JSONDecodeError):
+            data = load_json_file_capped(path)
+        except (OSError, ValueError):
             continue
         if isinstance(data, list) and data and isinstance(data[0], dict):
             data = data[0]
@@ -701,13 +763,13 @@ def _download_danbooru_with_gallery_dl(
     command = [
         sys.executable, "-m", "gallery_dl", "--config-ignore",
         "--quiet", "--no-mtime", "--no-part", "--windows-filenames",
-        "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M",
-        "--write-metadata", url,
+        "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M", "--range", f"1-{MAX_MEDIA_FILES}",
+        "--write-metadata", "--", url,
     ]
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=240, check=False,
+            timeout=240, check=False, env=_subprocess_env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as exc:
@@ -722,7 +784,7 @@ def _download_danbooru_with_gallery_dl(
     ]
     if result.returncode != 0:
         stderr_text = result.stderr or ""
-        logger.warning("Danbooru gallery-dl取得失敗 (終了コード=%s): %s", result.returncode, stderr_text[-1200:])
+        logger.warning("Danbooru gallery-dl取得失敗 (終了コード=%s): %s", result.returncode, redact_sensitive_text(stderr_text)[-1200:])
         if not media_paths:
             diagnostic = safe_exception_summary(RuntimeError(stderr_text or "gallery-dlからファイルが返りませんでした"), 600)
             raise RuntimeError(f"Danbooru取得失敗 (gallery-dl終了コード {result.returncode}): {diagnostic}")
@@ -730,6 +792,7 @@ def _download_danbooru_with_gallery_dl(
         raise FileNotFoundError("Danbooruから添付できる画像・動画を取得できませんでした。logs/bot.log を確認してください。")
     metadata = _read_danbooru_sidecar_metadata(media_dir)
     selected, media_type = _choose_media_files(media_paths)
+    _enforce_download_total(selected, config, "Danbooru")
     return selected, metadata, media_type
 
 
@@ -745,9 +808,8 @@ def _read_fantia_fanbox_sidecar_metadata(output_dir: Path, platform: str) -> dic
     )
     for path in candidates:
         try:
-            with path.open("r", encoding="utf-8") as fp:
-                data = json.load(fp)
-        except (OSError, json.JSONDecodeError):
+            data = load_json_file_capped(path)
+        except (OSError, ValueError):
             continue
         if isinstance(data, list) and data and isinstance(data[0], dict):
             data = data[0]
@@ -798,9 +860,8 @@ def _drop_cover_images(media_paths: list[Path]) -> list[Path]:
         sidecar = path.with_name(path.name + ".json")
         is_cover = False
         try:
-            with sidecar.open("r", encoding="utf-8") as fp:
-                is_cover = sidecar_is_cover_image(json.load(fp))
-        except (OSError, json.JSONDecodeError):
+            is_cover = sidecar_is_cover_image(load_json_file_capped(sidecar))
+        except (OSError, ValueError):
             is_cover = False
         if not is_cover:
             kept.append(path)
@@ -840,18 +901,18 @@ def _download_fantia_fanbox_with_gallery_dl(
         command = [
             sys.executable, "-m", "gallery_dl", "--config-ignore",
             "--quiet", "--no-mtime", "--no-part", "--windows-filenames",
-            "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M",
+            "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M", "--range", f"1-{MAX_MEDIA_FILES}",
             "--write-metadata",
         ]
         if source_kind == "file":
             command.extend(["--cookies", source_value])
         elif source_kind == "browser":
             command.extend(["--cookies-from-browser", f"{source_value}/{cookie_domain}"])
-        command.append(url)
+        command.extend(["--", url])
         try:
             result = subprocess.run(
                 command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=240, check=False,
+                timeout=240, check=False, env=_subprocess_env(),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except FileNotFoundError as exc:
@@ -870,23 +931,31 @@ def _download_fantia_fanbox_with_gallery_dl(
                 logger.info("%s用Cookieでの取得に成功しました (source=%s)。Cookie値は記録しません。", platform, source_label)
             metadata = _read_fantia_fanbox_sidecar_metadata(media_dir, platform)
             selected, media_type = _choose_media_files(_drop_cover_images(media_paths))
+            _enforce_download_total(selected, config, platform)
+            if partial is not None:
+                _remove_tree_quietly(partial[1])
             return selected, metadata, media_type
         if media_paths and partial is None:
             # Remember a partial result in case every later source fails,
             # matching the Pixiv/Bluesky behavior of using downloaded files.
             partial = (media_paths, media_dir)
+        elif not (partial is not None and partial[1] == media_dir):
+            # Only the first partial is kept; other failed attempts are
+            # deleted so cookie-source retries cannot multiply disk use.
+            _remove_tree_quietly(media_dir)
         if result.returncode == 0 and not media_paths:
             last_error = "gallery-dlからファイルが返りませんでした"
         else:
             last_error = result.stderr or f"gallery-dl終了コード {result.returncode}"
         logger.warning(
             "%s gallery-dl取得失敗 (source=%s, 終了コード=%s): %s",
-            platform, source_label, result.returncode, last_error[-1200:],
+            platform, source_label, result.returncode, redact_sensitive_text(last_error)[-1200:],
         )
     if partial is not None:
         media_paths, media_dir = partial
         metadata = _read_fantia_fanbox_sidecar_metadata(media_dir, platform)
         selected, media_type = _choose_media_files(_drop_cover_images(media_paths))
+        _enforce_download_total(selected, config, platform)
         return selected, metadata, media_type
     diagnostic = safe_exception_summary(RuntimeError(last_error), 600)
     raise RuntimeError(
@@ -1025,6 +1094,11 @@ def _download_misskey_with_api(
     if len(parts) != 2 or parts[0] != "notes":
         raise ValueError("Misskey.ioの投稿URLが不正です。")
     note_id = parts[1]
+    # Re-validate even though URLs arrive canonicalized: note_id is used
+    # in a local filename, where a backslash segment would traverse on
+    # Windows if this function were ever called with a raw URL.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{3,80}", note_id):
+        raise ValueError("Misskey.ioの投稿URLが不正です。")
     note = _misskey_api_note(note_id)
 
     media_note = note
@@ -1044,6 +1118,15 @@ def _download_misskey_with_api(
     downloaded: list[Path] = []
     total_bytes = 0
     opener = urllib.request.build_opener(_MisskeySafeRedirectHandler())
+    # Bound attachment count and overall time: per-read socket timeouts
+    # alone allow a slow drip of many tiny files to hold a worker.
+    if len(files) > 100:
+        logger.warning(
+            "Misskeyの添付ファイルが多すぎるため先頭100件だけ処理します (note_id=%s, 件数=%s)",
+            note_id, len(files),
+        )
+        files = files[:100]
+    download_deadline = time.monotonic() + 600
 
     for index, file_info in enumerate(files, start=1):
         if not isinstance(file_info, dict):
@@ -1060,6 +1143,8 @@ def _download_misskey_with_api(
         try:
             expected_size = int(expected_size) if expected_size is not None else None
         except (TypeError, ValueError):
+            expected_size = None
+        if expected_size is not None and expected_size < 0:
             expected_size = None
         if expected_size is not None and expected_size > max_total_bytes:
             raise RuntimeError(
@@ -1089,6 +1174,8 @@ def _download_misskey_with_api(
                             f"Misskey投稿の添付ファイル合計がBotの取得上限（{config['max_download_size_mb']}MB）を超えています。"
                         )
                 while True:
+                    if time.monotonic() > download_deadline:
+                        raise RuntimeError("Misskeyの添付ファイル取得が全体の制限時間を超えました。")
                     chunk = response.read(1024 * 1024)
                     if not chunk:
                         break
@@ -1181,8 +1268,32 @@ def download_media_sync(
     # Instagram falls through to the yt-dlp path below (with the gallery-dl
     # image fallback); browser cookies are reused the same way as for X.
 
+    # yt-dlp has only a socket timeout: a slow-drip or many-file download
+    # could occupy a worker indefinitely and exceed the total cap file by
+    # file. Abort from the progress hook on overall deadline / total bytes.
+    download_started = time.monotonic()
+    downloaded_by_name: dict[str, int] = {}
+    total_cap = mb_to_bytes(config["max_download_size_mb"])
+
+    def _progress_hook(status: dict[str, Any]) -> None:
+        if time.monotonic() - download_started > 1800:
+            raise yt_dlp.utils.DownloadError(
+                "ダウンロードが全体の制限時間（30分）を超えたため中止しました。"
+            )
+        filename = str(status.get("filename") or "")
+        downloaded = status.get("downloaded_bytes")
+        if filename and isinstance(downloaded, int):
+            downloaded_by_name[filename] = max(
+                downloaded_by_name.get(filename, 0), downloaded
+            )
+            if sum(downloaded_by_name.values()) > total_cap:
+                raise yt_dlp.utils.DownloadError(
+                    "ダウンロード合計がBotの取得上限を超えたため中止しました。"
+                )
+
     output_template = str(output_dir / "%(id)s.%(ext)s")
     params: dict[str, Any] = {
+        "progress_hooks": [_progress_hook],
         "outtmpl": {"default": output_template},
         "paths": {"home": str(output_dir), "temp": str(output_dir)},
         "noplaylist": True,
@@ -1242,12 +1353,15 @@ def download_media_sync(
             candidates = _find_downloaded_media(attempt_dir)
             if candidates:
                 selected, media_type = _choose_media_files(candidates)
+                _enforce_download_total(selected, config, "X/Instagram")
                 if source_kind != "anonymous":
                     logger.info("X用Cookieでの取得に成功しました (source=%s)。", source_label)
                 return selected, metadata, media_type
             yt_error = RuntimeError(f"{source_label}で取得しましたがメディアファイルがありません")
+            _remove_tree_quietly(attempt_dir)
         except Exception as exc:
             yt_error = exc
+            _remove_tree_quietly(attempt_dir)
             logger.warning("yt-dlp取得失敗 (source=%s): %s", source_label, safe_exception_summary(exc, 900))
             if source_index + 1 >= len(cookie_sources) or not looks_like_auth_error(exc):
                 break
@@ -1288,7 +1402,10 @@ def download_media_sync(
 
 def probe_duration_sync(path: Path, ffprobe_path: str) -> float:
     result = subprocess.run(
-        [ffprobe_path, "-v", "error", "-show_entries", "format=duration",
+        # Crafted containers must not make ffprobe/ffmpeg follow
+        # references to network or other local files.
+        [ffprobe_path, "-v", "error", "-protocol_whitelist", "file",
+         "-show_entries", "format=duration",
          "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
         capture_output=True,
         text=True,
@@ -1296,6 +1413,7 @@ def probe_duration_sync(path: Path, ffprobe_path: str) -> float:
         errors="replace",
         timeout=30,
         check=False,
+        env=_subprocess_env(),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode != 0:
@@ -1304,8 +1422,8 @@ def probe_duration_sync(path: Path, ffprobe_path: str) -> float:
         duration = float(result.stdout.strip())
     except (ValueError, TypeError) as exc:
         raise RuntimeError("メディアの再生時間が不明なため、圧縮サイズを計算できません。") from exc
-    if duration <= 0:
-        raise RuntimeError("メディアの再生時間が0以下のため、圧縮できません。")
+    if not math.isfinite(duration) or duration <= 0 or duration > 7 * 24 * 3600:
+        raise RuntimeError("メディアの再生時間が不正なため、圧縮できません。")
     return duration
 
 
@@ -1330,16 +1448,22 @@ def compress_video_sync(
     for attempt in range(config["compression_attempts"]):
         video_kbps = max(min_video_kbps, int(start_video_kbps * (0.72 ** attempt)))
         output = output_dir / f"compressed_{attempt + 1}.mp4"
+        # -fs bounds a decompression-bomb output (tiny input, huge
+        # duration) instead of letting it fill the disk before the
+        # size check; 4x headroom keeps overshoot detection meaningful.
+        output_cap = max_bytes * 4
         base_command = [
             ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-protocol_whitelist", "file",
             "-i", str(source), "-map", "0:v:0", "-map", "0:a?",
             "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{video_kbps}k",
             "-maxrate", f"{max(video_kbps, int(video_kbps * 1.15))}k",
             "-bufsize", f"{max(256, video_kbps * 2)}k",
             "-c:a", "aac", "-b:a", f"{audio_kbps}k",
-            "-movflags", "+faststart", "-map_metadata", "-1", str(output),
+            "-movflags", "+faststart", "-map_metadata", "-1",
+            "-fs", str(output_cap), str(output),
         ]
-        timeout = max(120, int(duration * 4 + 60))
+        timeout = min(7200, max(120, int(duration * 4 + 60)))
         result = None
         gpu_decode_requested = config.get("use_gpu_decode", True) and os.name == "nt"
 
@@ -1358,7 +1482,7 @@ def compress_video_sync(
                 )
                 result = subprocess.run(
                     gpu_command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=timeout, check=False,
+                    timeout=timeout, check=False, env=_subprocess_env(),
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except subprocess.TimeoutExpired as exc:
@@ -1371,7 +1495,7 @@ def compress_video_sync(
                 gpu_error = (result.stderr or "").strip()
                 logger.warning(
                     "D3D11VA GPUデコードに失敗したためCPUデコードへ切り替えます: %s",
-                    gpu_error[-600:] or f"終了コード {result.returncode}",
+                    redact_sensitive_text(gpu_error)[-600:] or f"終了コード {result.returncode}",
                 )
                 output.unlink(missing_ok=True)
                 result = None
@@ -1386,7 +1510,7 @@ def compress_video_sync(
                 )
                 result = subprocess.run(
                     base_command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=timeout, check=False,
+                    timeout=timeout, check=False, env=_subprocess_env(),
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except subprocess.TimeoutExpired as exc:
@@ -1394,9 +1518,15 @@ def compress_video_sync(
 
         if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
             output.unlink(missing_ok=True)
-            last_output = None
-            logger.warning("FFmpeg圧縮試行 %s が失敗しました: %s", attempt + 1, (result.stderr or "")[-1200:])
+            logger.warning("FFmpeg圧縮試行 %s が失敗しました: %s", attempt + 1, redact_sensitive_text(result.stderr or "")[-1200:])
             continue
+        if file_size_bytes(output) >= output_cap:
+            # Truncated by -fs: not a valid split source either.
+            output.unlink(missing_ok=True)
+            logger.warning("FFmpeg圧縮試行 %s の出力が上限で打ち切られました", attempt + 1)
+            continue
+        if last_output is not None and last_output != output:
+            last_output.unlink(missing_ok=True)
         last_output = output
         if file_size_bytes(output) <= max_bytes:
             return output
@@ -1432,7 +1562,7 @@ def split_video_sync(
         return [source]
     segment_seconds = max(0.5, duration * target_bytes / max(1, source_bytes))
     pattern = output_dir / "split_part_%03d.mp4"
-    timeout = max(120, int(duration * 2 + 60))
+    timeout = min(7200, max(120, int(duration * 2 + 60)))
 
     for attempt in range(12):
         for old_part in output_dir.glob("split_part_*.mp4"):
@@ -1440,8 +1570,15 @@ def split_video_sync(
                 old_part.unlink(missing_ok=True)
             except OSError:
                 pass
+        # Refuse before ffmpeg creates thousands of segment files.
+        if duration / max(segment_seconds, 0.01) > max(2000, max_parts * 4):
+            raise RuntimeError(
+                f"動画を分割するとパート数が多すぎます（設定上限は{max_parts}パートです）。"
+                " config.json の max_split_parts を増やすか、動画を短くしてください。"
+            )
         command = [
             ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-protocol_whitelist", "file",
             "-i", str(source), "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
             "-f", "segment", "-segment_time", f"{segment_seconds:.3f}",
             "-reset_timestamps", "1", "-segment_format", "mp4", str(pattern),
@@ -1453,7 +1590,7 @@ def split_video_sync(
         try:
             result = subprocess.run(
                 command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=timeout, check=False,
+                timeout=timeout, check=False, env=_subprocess_env(),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired as exc:
@@ -1464,7 +1601,7 @@ def split_video_sync(
             key=lambda path: path.name,
         )
         if result.returncode != 0 or len(parts) < 2:
-            logger.warning("動画分割に失敗しました: %s", (result.stderr or "出力パートが作成されませんでした")[-1000:])
+            logger.warning("動画分割に失敗しました: %s", redact_sensitive_text(result.stderr or "出力パートが作成されませんでした")[-1000:])
             for part in parts:
                 part.unlink(missing_ok=True)
             segment_seconds *= 0.65
@@ -1514,21 +1651,30 @@ def compress_audio_sync(
     for attempt in range(config["compression_attempts"]):
         bitrate = max(24, int(starting_kbps * (0.72 ** attempt)))
         output = output_dir / f"compressed_audio_{attempt + 1}.m4a"
+        output_cap = max_bytes * 4
         command = [
             ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-protocol_whitelist", "file",
             "-i", str(source), "-map", "0:a:0", "-vn", "-c:a", "aac",
-            "-b:a", f"{bitrate}k", "-movflags", "+faststart", "-map_metadata", "-1", str(output),
+            "-b:a", f"{bitrate}k", "-movflags", "+faststart", "-map_metadata", "-1",
+            "-fs", str(output_cap), str(output),
         ]
         logger.info("音声を圧縮します (試行 %s/%s、約 %s kbps)", attempt + 1, config["compression_attempts"], bitrate)
         result = subprocess.run(
             command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=max(120, int(duration * 4 + 60)), check=False,
+            timeout=min(7200, max(120, int(duration * 4 + 60))), check=False, env=_subprocess_env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
-            last_output = None
-            logger.warning("音声圧縮試行 %s が失敗しました: %s", attempt + 1, result.stderr[-1200:])
+            output.unlink(missing_ok=True)
+            logger.warning("音声圧縮試行 %s が失敗しました: %s", attempt + 1, redact_sensitive_text(result.stderr or "")[-1200:])
             continue
+        if file_size_bytes(output) >= output_cap:
+            output.unlink(missing_ok=True)
+            logger.warning("音声圧縮試行 %s の出力が上限で打ち切られました", attempt + 1)
+            continue
+        if last_output is not None and last_output != output:
+            last_output.unlink(missing_ok=True)
         last_output = output
         if file_size_bytes(output) <= max_bytes:
             return output
@@ -2369,49 +2515,85 @@ class XVideoBot(discord.Client):
 
         Shared by /clone_channel, /clone_server and continuous sync.
         Attachments at or under the target guild's upload limit are
-        re-uploaded (10 per message); larger ones fall back to a source
-        URL line so nothing is silently lost. Returns "copied",
-        "skipped" (nothing sendable) or "failed".
+        re-uploaded in batches bounded by both count (10) and cumulative
+        size; larger ones fall back to a source URL line so nothing is
+        silently lost. Attachments are downloaded one batch at a time so
+        a message full of near-limit files is never held in memory all
+        at once. Returns "copied", "skipped" or "failed".
         """
         webhook = await self._get_clone_webhook(target)
         if webhook is None:
             return "failed"
         upload_limit = int(getattr(target.guild, "filesize_limit", 0) or DISCORD_STANDARD_UPLOAD_LIMIT_BYTES)
         content = message.content or ""
-        files: list[discord.File] = []
+        sendable: list[discord.Attachment] = []
         fallback_urls: list[str] = []
         for attachment in message.attachments:
             if attachment.size and attachment.size > upload_limit:
                 fallback_urls.append(attachment.url)
-                continue
-            try:
-                files.append(await attachment.to_file(spoiler=attachment.is_spoiler()))
-            except discord.HTTPException:
-                fallback_urls.append(attachment.url)
+            else:
+                sendable.append(attachment)
         if fallback_urls:
             note = "\n".join(f"📎 {url}" for url in fallback_urls)
             content = f"{content}\n{note}" if content else note
         embeds = [embed for embed in message.embeds if embed.type == "rich"]
-        if not content and not files and not embeds:
+        if not content and not sendable and not embeds:
             return "skipped"
         username = sanitize_webhook_username(getattr(message.author, "display_name", ""))
         avatar = getattr(message.author, "display_avatar", None)
         avatar_url = avatar.url if avatar is not None else None
         content_chunks = split_message_content(content) or [""]
-        file_batches = chunk_attachments(files) or [[]]
+        # Unknown sizes count as a full-limit file so they batch alone.
+        file_batches = chunk_attachments_by_size(
+            [attachment.size or upload_limit for attachment in sendable],
+            max_total_bytes=upload_limit,
+        ) or [[]]
         send_count = max(len(content_chunks), len(file_batches))
+        late_fallback_urls: list[str] = []
         try:
             for index in range(send_count):
-                await webhook.send(
-                    content=content_chunks[index] if index < len(content_chunks) else "",
-                    username=username,
-                    avatar_url=avatar_url,
-                    embeds=embeds if index == 0 else [],
-                    files=file_batches[index] if index < len(file_batches) else [],
-                    allowed_mentions=discord.AllowedMentions.none(),
-                    suppress_embeds=True,
-                    wait=False,
-                )
+                files: list[discord.File] = []
+                try:
+                    if index < len(file_batches):
+                        for attachment_index in file_batches[index]:
+                            attachment = sendable[attachment_index]
+                            try:
+                                files.append(await attachment.to_file(
+                                    spoiler=attachment.is_spoiler()))
+                            except discord.HTTPException:
+                                late_fallback_urls.append(attachment.url)
+                    chunk_content = (
+                        content_chunks[index] if index < len(content_chunks) else ""
+                    )
+                    if not chunk_content and not files and not (embeds and index == 0):
+                        continue
+                    await webhook.send(
+                        content=chunk_content,
+                        username=username,
+                        avatar_url=avatar_url,
+                        embeds=embeds if index == 0 else [],
+                        files=files,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        suppress_embeds=True,
+                        wait=False,
+                    )
+                finally:
+                    for file_obj in files:
+                        try:
+                            file_obj.close()
+                        except Exception:
+                            pass
+            if late_fallback_urls:
+                note = "\n".join(f"📎 {url}" for url in late_fallback_urls)
+                for chunk in split_message_content(note):
+                    await webhook.send(
+                        content=chunk,
+                        username=username,
+                        avatar_url=avatar_url,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        suppress_embeds=True,
+                        wait=False,
+                    )
         except discord.HTTPException:
             self.logger.warning(
                 "メッセージの複製に失敗しました (source_message_id=%s, target_channel_id=%s)",
@@ -2919,6 +3101,7 @@ class XVideoBot(discord.Client):
         }
         self._source_batches[message.id] = batch
 
+        queue_full_notified = False
         for url, status_id in found:
             try:
                 claimed = self.dedup_store.claim(
@@ -2946,7 +3129,9 @@ class XVideoBot(discord.Client):
             except asyncio.QueueFull:
                 batch["can_delete"] = False
                 self.dedup_store.set_status(status_id, "failed", "Queue full")
-                await self._reply_safely(message, "⚠️ Botの処理キューが満杯です。時間をおいてリンクを再投稿してください。")
+                if not queue_full_notified:
+                    queue_full_notified = True
+                    await self._reply_safely(message, "⚠️ Botの処理キューが満杯です。時間をおいてリンクを再投稿してください。")
 
         batch["finalized"] = True
         if batch["queued"] != batch["expected"]:
@@ -3126,6 +3311,9 @@ class XVideoBot(discord.Client):
 
                 if not media_paths:
                     raise FileNotFoundError("ダウンロードされたメディアファイルがありません。")
+                # Belt and braces: every download path already enforces
+                # the per-job total, but never trust a single layer.
+                _enforce_download_total(media_paths, self.config, "メディア")
                 limit = self._upload_limit_bytes(job.message)
                 upload_paths: list[Path] = []
                 for media_path in media_paths:
@@ -3310,10 +3498,48 @@ class XVideoBot(discord.Client):
         suppress_embeds = bool(channel_display.get("suppress_embeds", True))
         source_ref = f"<{job.url}>" if suppress_embeds else job.url
         # Discord accepts at most 10 attachments per message. Split videos
-        # and multi-image posts alike are sent as sequential batches; the
-        # metadata text goes on the first message only.
-        batches = list(zip(chunk_attachments(paths), chunk_attachments(filenames)))
+        # and multi-image posts alike are sent as sequential batches,
+        # bounded by cumulative size as well as count; the metadata text
+        # goes on the first message only.
+        sizes = [file_size_bytes(path) for path in paths]
+        batch_indexes = chunk_attachments_by_size(
+            sizes, max_total_bytes=self._upload_limit_bytes(job.message)
+        )
+        batches = [
+            ([paths[i] for i in indexes], [filenames[i] for i in indexes])
+            for indexes in batch_indexes
+        ]
         batch_count = len(batches)
+        # Resume support: batches posted by a previous attempt of this
+        # job are recorded in the dedup DB, so reposting the link after
+        # a mid-split failure continues instead of duplicating them.
+        fingerprint = upload_fingerprint(
+            filenames, sizes, [len(indexes) for indexes in batch_indexes],
+            context=str(job.message.channel.id),
+        )
+        try:
+            already_sent = self.dedup_store.get_upload_progress(
+                job.status_id, fingerprint
+            )
+        except Exception:
+            already_sent = 0
+        resume_batches = 0
+        sent_files = 0
+        for indexes in batch_indexes:
+            if sent_files + len(indexes) <= already_sent:
+                sent_files += len(indexes)
+                resume_batches += 1
+            else:
+                break
+        if sent_files != already_sent:
+            # Progress does not align with this plan; start over.
+            resume_batches = 0
+            sent_files = 0
+        elif already_sent:
+            self.logger.info(
+                "アップロードを再開します (投稿ID=%s、送信済み%s/%sファイル)",
+                job.status_id, already_sent, len(paths),
+            )
         if media_type == "image":
             split_label = f"🖼️ 画像{len(paths)}枚"
             continuation_label = "🖼️ 画像の続き"
@@ -3325,6 +3551,8 @@ class XVideoBot(discord.Client):
             continuation_label = "📎 続き"
         sent_messages: list[discord.Message] = []
         for batch_index, (batch_paths, batch_filenames) in enumerate(batches):
+            if batch_index < resume_batches:
+                continue
             if batch_index == 0:
                 batch_content = content
                 if batch_count > 1:
@@ -3357,17 +3585,33 @@ class XVideoBot(discord.Client):
                     break
                 except discord.HTTPException as exc:
                     last_error = exc
-                    if exc.status < 500 or attempt >= 2:
+                    # Only 429 is safe to retry: the message was not
+                    # created. A 5xx/timeout may mean Discord accepted
+                    # the batch but the response was lost; resending
+                    # would duplicate it. The job fails instead and a
+                    # repost resumes from the recorded progress.
+                    if exc.status != 429 or attempt >= 2:
                         break
                     await asyncio.sleep(2 ** (attempt + 1))
                 except (asyncio.TimeoutError, OSError) as exc:
                     last_error = exc
-                    if attempt >= 2:
-                        break
-                    await asyncio.sleep(2 ** (attempt + 1))
+                    break
             if last_error is not None:
                 break
+            sent_files += len(batch_paths)
+            try:
+                self.dedup_store.set_upload_progress(
+                    job.status_id, fingerprint, sent_files
+                )
+            except Exception:
+                self.logger.warning(
+                    "アップロード進捗を記録できませんでした (投稿ID=%s)", job.status_id
+                )
         if last_error is None:
+            try:
+                self.dedup_store.clear_upload_progress(job.status_id)
+            except Exception:
+                pass
             return sent_messages
         # A later batch failed after earlier ones were posted. Remember
         # the partial converted posts so held sync can still forward
